@@ -171,6 +171,38 @@ def json_stays_readonly_in_a_terminal():
         print("PASS: PTY bare --json previews without prompts, changes, or terminal escapes")
 
 
+def json_writes_never_prompt_with_redirected_stdout():
+    with tempfile.TemporaryDirectory(prefix="hizuke-pty-json-writes-") as temporary:
+        root = Path(temporary)
+        (root / "a.jpg").write_bytes(b"photo")
+
+        def refuse(command, expected, *args):
+            before = snapshot(root)
+            master, slave = pty.openpty()
+            try:
+                result = subprocess.run(
+                    [BIN, command, root, "--json", *args],
+                    stdin=slave, stdout=subprocess.PIPE, stderr=slave, timeout=10,
+                )
+                assert result.returncode == 1, result.stdout
+                assert expected in json.loads(result.stdout)["error"]["message"]
+                assert not select.select([master], [], [], 0)[0], "unexpected terminal output"
+                assert snapshot(root) == before
+            finally:
+                os.close(slave)
+                os.close(master)
+
+        refuse("apply", "--yes")
+        subprocess.run([BIN, "apply", root, "-y"], capture_output=True, check=True)
+        refuse("undo", "--yes")
+        (root / ".hizuke/transactions/unfinished").mkdir()
+        refuse("recover", "--yes")
+        subprocess.run([BIN, "recover", root, "-y"], capture_output=True, check=True)
+        fixtures(root)
+        refuse("apply", "--duplicates", "--yes")
+        print("PASS: JSON writes require explicit consent and duplicate policy without PTY prompts")
+
+
 def sigint_at_duplicate_prompt_cancels_without_writes():
     with tempfile.TemporaryDirectory(prefix="hizuke-pty-sigint-") as temporary:
         root = Path(temporary)
@@ -272,6 +304,7 @@ quit_without_changes()
 reject_final_confirmation_without_changes()
 bare_current_directory_interactive()
 json_stays_readonly_in_a_terminal()
+json_writes_never_prompt_with_redirected_stdout()
 sigint_at_duplicate_prompt_cancels_without_writes()
 quiet_keeps_questions_visible()
 duplicate_changed_while_user_considers_confirmation()

@@ -18,7 +18,7 @@ pub enum Color {
 
 #[derive(Args, Clone, Debug)]
 pub struct Output {
-    /// Emit JSON; suppress progress and color
+    /// Emit JSON without prompts, progress or color. Changes require --yes
     #[arg(long, global = true)]
     pub json: bool,
     /// Suppress routine output (questions and errors remain visible)

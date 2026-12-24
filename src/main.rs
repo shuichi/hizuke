@@ -231,6 +231,14 @@ fn run(cli: Cli) -> Result<()> {
     }
 }
 
+fn require_json_consent(output: &Output, yes: bool) -> Result<()> {
+    ensure!(
+        !output.json || yes,
+        "changes with --json require --yes. Inspect with --dry-run first. No files were changed"
+    );
+    Ok(())
+}
+
 fn scan_and_run(
     args: ScanArgs,
     apply: bool,
@@ -239,6 +247,7 @@ fn scan_and_run(
     input: &mut Input,
 ) -> Result<()> {
     if apply {
+        require_json_consent(output, yes)?;
         for entry in engine::history(&args.directory)? {
             ensure!(
                 !matches!(
@@ -272,6 +281,10 @@ fn scan_and_run(
             DuplicatePolicy::Skip => DuplicateChoice::Skip,
             DuplicatePolicy::Ask if !apply => DuplicateChoice::Pending,
             DuplicatePolicy::Ask => {
+                ensure!(
+                    !output.json,
+                    "exact duplicates with --json require --duplicates keep-all or --duplicates skip. No files were changed"
+                );
                 ensure!(
                     interactive(),
                     "exact duplicates require an interactive choice; --yes does not select a keeper. Run in a terminal, or explicitly use --duplicates keep-all or --duplicates skip. No files were changed"
@@ -311,22 +324,15 @@ fn scan_and_run(
         yes,
         input,
     )?;
-    {
+    let prepared = {
         let progress = output.progress("Checking that files are unchanged");
-        for (index, image) in scan.images.iter().enumerate() {
-            ensure!(
-                metadata::fingerprint(&scan.root.join(&image.path))? == image.fingerprint,
-                "file changed since scanning: {:?}; no files were changed",
-                image.path
-            );
-            progress.update(index + 1, scan.images.len());
-        }
-    }
-    let transaction = {
-        let progress = output.progress("Renaming files");
-        engine::apply_with_progress(&scan.root, &plan.operations, &|done, total| {
+        engine::prepare_apply(&scan, &plan.operations, &|done, total| {
             progress.update(done, total)
         })?
+    };
+    let transaction = {
+        let progress = output.progress("Renaming files");
+        engine::apply_prepared(prepared, &|done, total| progress.update(done, total))?
     };
     if output.json {
         write_json(
@@ -351,6 +357,9 @@ fn scan_and_run(
 }
 
 fn restore(args: TransactionArgs, recover: bool, output: &Output, input: &mut Input) -> Result<()> {
+    if !args.dry_run {
+        require_json_consent(output, args.yes)?;
+    }
     let entries = engine::history(&args.directory)?;
     let eligible = |status: &str| {
         if recover {
@@ -378,7 +387,8 @@ fn restore(args: TransactionArgs, recover: bool, output: &Output, input: &mut In
         entry.id,
         entry.status
     );
-    let detail = engine::inspect(&args.directory, &entry.id)?;
+    let detail = engine::preview_restore(&args.directory, &entry.id)?;
+    let remaining = detail.entries.len();
     if args.dry_run {
         return if output.json {
             write_json(&detail)
@@ -390,10 +400,7 @@ fn restore(args: TransactionArgs, recover: bool, output: &Output, input: &mut In
         print_restore(&detail, output, true)?;
     }
     confirm(
-        &format!(
-            "Restore these original names? ({} file(s))",
-            entry.operations
-        ),
+        &format!("Restore these original names? ({remaining} file(s))"),
         args.yes,
         input,
     )?;
@@ -407,13 +414,12 @@ fn restore(args: TransactionArgs, recover: bool, output: &Output, input: &mut In
     };
     if output.json {
         write_json(
-            &serde_json::json!({"schema_version":1,"transaction":id,"restored":entry.operations,"status":"restored"}),
+            &serde_json::json!({"schema_version":1,"transaction":id,"restored":remaining,"status":"restored"}),
         )?;
     } else if !output.quiet {
         writeln!(
             io::stdout().lock(),
-            "Restored {} original name(s). Transaction: {id}",
-            entry.operations
+            "Restored {remaining} original name(s). Transaction: {id}"
         )?;
     }
     Ok(())

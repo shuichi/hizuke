@@ -19,7 +19,7 @@ _hizuke() {
 '--timezone=[EXIF camera time / local MP4 and mtime by default; UTC uses EXIF offsets]:TIMEZONE:((local\:"Preserve EXIF camera wall time; use local time for MP4 and mtime"
 utc\:"Convert EXIF with its matching offset to UTC; use UTC for MP4 and mtime"))' \
 '--duplicates=[Exact duplicates\: choose a keeper, retain all copies, or skip the group]:DUPLICATES:(ask keep-all skip)' \
-'--json[Emit JSON; suppress progress and color]' \
+'--json[Emit JSON without prompts, progress or color. Changes require --yes]' \
 '(-v --verbose)-q[Suppress routine output (questions and errors remain visible)]' \
 '(-v --verbose)--quiet[Suppress routine output (questions and errors remain visible)]' \
 '-v[Also show unchanged files and full diagnostic details]' \
@@ -52,7 +52,7 @@ utc\:"Convert EXIF with its matching offset to UTC; use UTC for MP4 and mtime"))
 '--color=[Color policy; auto respects NO_COLOR and terminal detection]:COLOR:(auto always never)' \
 '-r[Include subdirectories, excluding links and separately managed libraries]' \
 '--recursive[Include subdirectories, excluding links and separately managed libraries]' \
-'--json[Emit JSON; suppress progress and color]' \
+'--json[Emit JSON without prompts, progress or color. Changes require --yes]' \
 '(-v --verbose)-q[Suppress routine output (questions and errors remain visible)]' \
 '(-v --verbose)--quiet[Suppress routine output (questions and errors remain visible)]' \
 '-v[Also show unchanged files and full diagnostic details]' \
@@ -70,7 +70,7 @@ utc\:"Convert EXIF with its matching offset to UTC; use UTC for MP4 and mtime"))
 '--color=[Color policy; auto respects NO_COLOR and terminal detection]:COLOR:(auto always never)' \
 '-r[Include subdirectories, excluding links and separately managed libraries]' \
 '--recursive[Include subdirectories, excluding links and separately managed libraries]' \
-'--json[Emit JSON; suppress progress and color]' \
+'--json[Emit JSON without prompts, progress or color. Changes require --yes]' \
 '(-v --verbose)-q[Suppress routine output (questions and errors remain visible)]' \
 '(-v --verbose)--quiet[Suppress routine output (questions and errors remain visible)]' \
 '-v[Also show unchanged files and full diagnostic details]' \
@@ -92,7 +92,7 @@ utc\:"Convert EXIF with its matching offset to UTC; use UTC for MP4 and mtime"))
 '--yes[Apply without final confirmation; never answers duplicate questions]' \
 '-n[Preview only; always takes precedence over --yes]' \
 '--dry-run[Preview only; always takes precedence over --yes]' \
-'--json[Emit JSON; suppress progress and color]' \
+'--json[Emit JSON without prompts, progress or color. Changes require --yes]' \
 '(-v --verbose)-q[Suppress routine output (questions and errors remain visible)]' \
 '(-v --verbose)--quiet[Suppress routine output (questions and errors remain visible)]' \
 '-v[Also show unchanged files and full diagnostic details]' \
@@ -114,7 +114,7 @@ utc\:"Convert EXIF with its matching offset to UTC; use UTC for MP4 and mtime"))
 '--yes[Apply without final confirmation; never answers duplicate questions]' \
 '-n[Preview only; always takes precedence over --yes]' \
 '--dry-run[Preview only; always takes precedence over --yes]' \
-'--json[Emit JSON; suppress progress and color]' \
+'--json[Emit JSON without prompts, progress or color. Changes require --yes]' \
 '(-v --verbose)-q[Suppress routine output (questions and errors remain visible)]' \
 '(-v --verbose)--quiet[Suppress routine output (questions and errors remain visible)]' \
 '-v[Also show unchanged files and full diagnostic details]' \
@@ -132,7 +132,7 @@ _arguments "${_arguments_options[@]}" : \
 '--yes[Skip final confirmation]' \
 '-n[Read-only preview of the restoration]' \
 '--dry-run[Read-only preview of the restoration]' \
-'--json[Emit JSON; suppress progress and color]' \
+'--json[Emit JSON without prompts, progress or color. Changes require --yes]' \
 '(-v --verbose)-q[Suppress routine output (questions and errors remain visible)]' \
 '(-v --verbose)--quiet[Suppress routine output (questions and errors remain visible)]' \
 '-v[Also show unchanged files and full diagnostic details]' \
@@ -150,7 +150,7 @@ _arguments "${_arguments_options[@]}" : \
 '--yes[Skip final confirmation]' \
 '-n[Read-only preview of the restoration]' \
 '--dry-run[Read-only preview of the restoration]' \
-'--json[Emit JSON; suppress progress and color]' \
+'--json[Emit JSON without prompts, progress or color. Changes require --yes]' \
 '(-v --verbose)-q[Suppress routine output (questions and errors remain visible)]' \
 '(-v --verbose)--quiet[Suppress routine output (questions and errors remain visible)]' \
 '-v[Also show unchanged files and full diagnostic details]' \
@@ -164,7 +164,7 @@ _arguments "${_arguments_options[@]}" : \
 _arguments "${_arguments_options[@]}" : \
 '--transaction=[]:TRANSACTION:_default' \
 '--color=[Color policy; auto respects NO_COLOR and terminal detection]:COLOR:(auto always never)' \
-'--json[Emit JSON; suppress progress and color]' \
+'--json[Emit JSON without prompts, progress or color. Changes require --yes]' \
 '(-v --verbose)-q[Suppress routine output (questions and errors remain visible)]' \
 '(-v --verbose)--quiet[Suppress routine output (questions and errors remain visible)]' \
 '-v[Also show unchanged files and full diagnostic details]' \
@@ -177,7 +177,7 @@ _arguments "${_arguments_options[@]}" : \
 (completions)
 _arguments "${_arguments_options[@]}" : \
 '--color=[Color policy; auto respects NO_COLOR and terminal detection]:COLOR:(auto always never)' \
-'--json[Emit JSON; suppress progress and color]' \
+'--json[Emit JSON without prompts, progress or color. Changes require --yes]' \
 '(-v --verbose)-q[Suppress routine output (questions and errors remain visible)]' \
 '(-v --verbose)--quiet[Suppress routine output (questions and errors remain visible)]' \
 '-v[Also show unchanged files and full diagnostic details]' \

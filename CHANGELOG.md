@@ -4,6 +4,21 @@
 
 - Added MP4 discovery and movie-header creation dates (32/64-bit `mvhd`), local/UTC conversion, and mtime fallback without external video tools.
 - Added MP4 date counts to preview/JSON summaries and documented MP4 timestamp semantics.
+- Fixed repeated journal write failures by syncing outstanding HEAD records before publishing a new revision.
+- Hold the collection lock from the post-confirmation file check through commit so concurrent duplicate choices cannot archive every copy.
+- Rollback and recovery now leave files already at their original paths in place, including files that could not be staged.
+- Reject symlink roots even when the directory argument ends in a separator or `/.`.
+- Read WebP EXIF chunks with either a TIFF header or a JPEG-style `Exif\0\0` prefix.
+- Recheck all final names and archived duplicates before marking an apply transaction as committed.
+- Store Windows file identities across confirmation, undo and recovery while retaining support for older journals.
+- Ignore regular `.DS_Store` files in the transaction list and report the paths of unexpected entries.
+- Fall back to mtime with a warning for out-of-bounds HEIC metadata offsets while propagating device errors.
+- Reject new scans and renames inside `.git` while keeping existing history available for undo and recovery.
+- Check for changed files and occupied paths in undo and recovery previews. Resolve interrupted moves without writing to history.
+- Require `--yes` for changes with `--json` and an explicit duplicate policy when needed. JSON mode never prompts.
+- Use the locked scan verification for the apply preflight, saving one full read per moved file.
+- Skip excluded directories before opening them and list each visited directory once during discovery.
+- Align the Cargo license identifier with the bundled GNU GPL v3 license.
 
 ## 0.2.0
 

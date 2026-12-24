@@ -14,7 +14,6 @@ use chrono::{Datelike, Duration, Local, NaiveDate, NaiveDateTime, Utc};
 use exif::{In, Tag, Value};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use walkdir::WalkDir;
 
 #[derive(clap::ValueEnum, Clone, Copy, Debug)]
 pub enum Timezone {
@@ -32,6 +31,46 @@ pub struct Fingerprint {
     pub modified_nanos: u32,
     pub device: Option<u64>,
     pub inode: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub windows_id: Option<WindowsFileIdentity>,
+}
+
+impl Fingerprint {
+    /// Fast preflight for an already hashed source. Each move still requires
+    /// a full digest check, including for edits that preserve size and mtime.
+    pub(crate) fn matches_metadata(&self, path: &Path) -> Result<bool> {
+        let metadata = fs::symlink_metadata(path)?;
+        if !metadata.is_file()
+            || self.size != metadata.len()
+            || (self.modified_secs, self.modified_nanos) != epoch_parts(metadata.modified()?)?
+        {
+            return Ok(false);
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if self.device != Some(metadata.dev()) || self.inode != Some(metadata.ino()) {
+                return Ok(false);
+            }
+        }
+        #[cfg(windows)]
+        {
+            let (file, _) = open_regular(path)?;
+            if self.windows_id != Some(windows_file_identity(&file)?) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// Old Windows journals recorded only size, digest and mtime. Relax the
+    /// ID check only for a missing *recorded* ID, never for a missing live ID.
+    pub(crate) fn matches_current(&self, mut current: Self) -> bool {
+        if self.windows_id.is_none() && self.device.is_none() && self.inode.is_none() {
+            current.windows_id = None;
+        }
+        self == &current
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -87,91 +126,8 @@ fn scan_with_workers(
     workers: usize,
 ) -> Result<Scan> {
     crate::control::check_cancelled()?;
-    let input_meta =
-        fs::symlink_metadata(root).with_context(|| format!("cannot inspect directory {root:?}"))?;
-    ensure!(
-        input_meta.is_dir() && !input_meta.file_type().is_symlink(),
-        "input must be a directory, not a symlink: {root:?}"
-    );
-    let root =
-        fs::canonicalize(root).with_context(|| format!("cannot resolve directory {root:?}"))?;
-    ensure!(
-        root.to_str().is_some(),
-        "non-UTF-8 root paths are not supported: {root:?}"
-    );
-    ensure!(
-        !root.components().any(|c| c
-            .as_os_str()
-            .to_str()
-            .is_some_and(crate::engine::is_state_dir_name)),
-        "refusing to scan a reserved hizuke state directory"
-    );
-    let mut result = Scan {
-        root: root.clone(),
-        images: Vec::new(),
-        skipped: 0,
-        skipped_directories: 0,
-        warnings: Vec::new(),
-    };
-    let mut walker = WalkDir::new(&root).follow_links(false).sort_by_file_name();
-    if !recursive {
-        walker = walker.max_depth(1);
-    }
-    let mut walker = walker.into_iter();
-    let mut candidates = Vec::new();
-    while let Some(entry) = walker.next() {
-        crate::control::check_cancelled()?;
-        let entry = entry.with_context(|| format!("cannot traverse {root:?}"))?;
-        if entry.depth() == 0 {
-            continue;
-        }
-        let reserved = entry.file_name().to_str().is_some_and(|name| {
-            crate::engine::is_state_dir_name(name) || name.eq_ignore_ascii_case(".git")
-        });
-        if reserved {
-            if entry.file_type().is_dir() {
-                walker.skip_current_dir();
-            }
-            continue;
-        }
-        ensure!(
-            entry.path().to_str().is_some(),
-            "non-UTF-8 paths are not supported; no files were changed: {:?}",
-            entry.path()
-        );
-        if entry.file_type().is_dir() {
-            if recursive && directory_has_state(entry.path())? {
-                walker.skip_current_dir();
-                result.skipped_directories += 1;
-                result.warnings.push(format!(
-                    "skipped independently managed directory {:?}; process that directory separately", entry.path()));
-            }
-            continue;
-        }
-        if !entry.file_type().is_file() {
-            result.skipped += 1;
-            if entry.file_type().is_symlink() {
-                result
-                    .warnings
-                    .push(format!("skipped symlink: {:?}", entry.path()));
-            }
-            continue;
-        }
-        let extension = entry
-            .path()
-            .extension()
-            .and_then(|v| v.to_str())
-            .unwrap_or("");
-        if !MEDIA_EXTENSIONS
-            .iter()
-            .any(|supported| extension.eq_ignore_ascii_case(supported))
-        {
-            result.skipped += 1;
-            continue;
-        }
-        candidates.push(entry.path().strip_prefix(&root)?.to_path_buf());
-    }
-    candidates.sort();
+    let root = crate::engine::canonical_media_root(root)?;
+    let (mut result, candidates) = discover(&root, recursive, |path| fs::read_dir(path))?;
     let count = candidates.len();
     progress(0, count);
     let next = AtomicUsize::new(0);
@@ -232,23 +188,90 @@ fn scan_with_workers(
     Ok(result)
 }
 
-fn directory_has_state(path: &Path) -> Result<bool> {
-    // Listing names also recognizes case variants on case-sensitive filesystems.
-    // Any marker type, including a symlink, forms a boundary and is never followed.
-    let entries =
-        fs::read_dir(path).with_context(|| format!("cannot inspect directory {path:?}"))?;
-    for entry in entries {
+fn discover(
+    root: &Path,
+    recursive: bool,
+    mut read_dir: impl FnMut(&Path) -> std::io::Result<fs::ReadDir>,
+) -> Result<(Scan, Vec<PathBuf>)> {
+    let mut result = Scan {
+        root: root.to_owned(),
+        images: Vec::new(),
+        skipped: 0,
+        skipped_directories: 0,
+        warnings: Vec::new(),
+    };
+    let mut candidates = Vec::new();
+    let mut pending = Vec::new();
+    queue_directory(root, &mut result, &mut pending, &mut read_dir)?;
+    while let Some((path, kind)) = pending.pop() {
         crate::control::check_cancelled()?;
-        let entry = entry.with_context(|| format!("cannot inspect directory {path:?}"))?;
-        if entry
-            .file_name()
-            .to_str()
-            .is_some_and(crate::engine::is_state_dir_name)
+        ensure!(
+            path.to_str().is_some(),
+            "non-UTF-8 paths are not supported; no files were changed: {path:?}"
+        );
+        if kind.is_dir() {
+            if recursive {
+                queue_directory(&path, &mut result, &mut pending, &mut read_dir)?;
+            }
+            continue;
+        }
+        let extension = path.extension().and_then(|v| v.to_str()).unwrap_or("");
+        if kind.is_file()
+            && MEDIA_EXTENSIONS
+                .iter()
+                .any(|supported| extension.eq_ignore_ascii_case(supported))
         {
-            return Ok(true);
+            candidates.push(path.strip_prefix(root)?.to_path_buf());
+        } else {
+            result.skipped += 1;
+            if kind.is_symlink() {
+                result.warnings.push(format!("skipped symlink: {path:?}"));
+            }
         }
     }
-    Ok(false)
+    Ok((result, candidates))
+}
+
+fn queue_directory(
+    path: &Path,
+    scan: &mut Scan,
+    pending: &mut Vec<(PathBuf, fs::FileType)>,
+    read_dir: &mut impl FnMut(&Path) -> std::io::Result<fs::ReadDir>,
+) -> Result<()> {
+    let context = || format!("cannot inspect directory {path:?}");
+    // A queued directory may have been replaced by a symlink since discovery.
+    ensure!(
+        fs::symlink_metadata(path).with_context(context)?.is_dir(),
+        "directory changed during scan: {path:?}"
+    );
+    let start = pending.len();
+    for entry in read_dir(path).with_context(context)? {
+        crate::control::check_cancelled()?;
+        let entry = entry.with_context(context)?;
+        if let Some(name) = entry.file_name().to_str() {
+            if crate::engine::is_state_dir_name(name) {
+                if path != scan.root {
+                    // Any marker type (including a symlink) makes the entire
+                    // directory independent. No queued child has been visited.
+                    pending.truncate(start);
+                    scan.skipped_directories += 1;
+                    scan.warnings.push(format!(
+                        "skipped independently managed directory {path:?}; process that directory separately"
+                    ));
+                    return Ok(());
+                }
+                continue;
+            }
+            if name.eq_ignore_ascii_case(".git") {
+                continue;
+            }
+        }
+        pending.push((entry.path(), entry.file_type().with_context(context)?));
+    }
+    // Popping siblings in path order yields sorted candidates and warnings
+    // without a second global sort or an open directory handle per ancestor.
+    pending[start..].sort_unstable_by(|a, b| b.0.cmp(&a.0));
+    Ok(())
 }
 
 /// Identity and metadata sampled around each read; atime is deliberately excluded.
@@ -288,9 +311,11 @@ impl Snapshot {
     }
 }
 
-#[cfg(windows)]
-#[derive(Debug, PartialEq, Eq)]
-enum WindowsFileIdentity {
+/// Keep the identity in the journal on every platform, including all 128
+/// file ID bits when the Windows filesystem supports them.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum WindowsFileIdentity {
     Extended { volume: u64, index: [u8; 16] },
     Basic { volume: u32, index: u64 },
 }
@@ -410,11 +435,19 @@ fn verify_stable(path: &Path, file: &File, before: &Snapshot) -> Result<()> {
     Ok(())
 }
 
+#[cfg(test)]
+thread_local! {
+    // Per thread so concurrent tests and the scanner's workers are independent.
+    pub(crate) static HASH_PASSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 fn hash_reader(
     file: &mut File,
     before: &Snapshot,
     check: &dyn Fn() -> Result<()>,
 ) -> Result<Fingerprint> {
+    #[cfg(test)]
+    HASH_PASSES.set(HASH_PASSES.get() + 1);
     let mut digest = Sha256::new();
     let mut buffer = [0u8; 128 * 1024];
     let mut size = 0u64;
@@ -450,6 +483,10 @@ fn hash_reader(
         modified_nanos,
         device,
         inode,
+        #[cfg(windows)]
+        windows_id: Some(windows_file_identity(file)?),
+        #[cfg(not(windows))]
+        windows_id: None,
     })
 }
 
@@ -509,6 +546,7 @@ pub fn byte_equal(a: &Path, b: &Path) -> Result<bool> {
 // metadata chunks. Seeking to HEIF extents does not replenish this budget.
 struct ReadBudget<R> {
     inner: R,
+    file_size: u64,
     remaining: u64,
     hit: bool,
 }
@@ -533,7 +571,17 @@ impl<R: Read> Read for ReadBudget<R> {
 impl<R: Seek> Seek for ReadBudget<R> {
     fn seek(&mut self, position: SeekFrom) -> std::io::Result<u64> {
         crate::control::check_cancelled().map_err(std::io::Error::other)?;
-        self.inner.seek(position)
+        // A corrupt HEIF box or item offset can exceed even the OS seek range.
+        // Treat only those out-of-file positions as truncated input. Preserve
+        // real I/O errors from seeks within the file.
+        let offset = match position {
+            SeekFrom::Start(offset) => Some(offset),
+            SeekFrom::End(delta) => self.file_size.checked_add_signed(delta),
+            SeekFrom::Current(delta) => self.inner.stream_position()?.checked_add_signed(delta),
+        }
+        .filter(|&offset| offset <= self.file_size)
+        .ok_or(std::io::ErrorKind::UnexpectedEof)?;
+        self.inner.seek(SeekFrom::Start(offset))
     }
 }
 
@@ -605,8 +653,47 @@ fn read_mp4_time(
     }
 }
 
+// kamadak-exif treats every WebP EXIF chunk as bare TIFF. Some encoders
+// retain the JPEG APP1 identifier. Only strip it at the start of that chunk.
+// The caller consumed "RIFF" and supplies the same bounded stream as for TIFF.
+fn webp_exif(mut input: impl Read) -> Result<Vec<u8>, exif::Error> {
+    let mut length = [0; 4];
+    input.read_exact(&mut length)?;
+    let mut riff = input.take(u64::from(u32::from_le_bytes(length)));
+    let mut kind = [0; 4];
+    riff.read_exact(&mut kind)?;
+    if kind != *b"WEBP" {
+        return Err(exif::Error::InvalidFormat("Not a WebP file"));
+    }
+    while riff.limit() != 0 {
+        riff.read_exact(&mut kind)?;
+        riff.read_exact(&mut length)?;
+        let size = u64::from(u32::from_le_bytes(length));
+        if size > riff.limit() {
+            return Err(exif::Error::InvalidFormat("WebP chunk exceeds RIFF size"));
+        }
+        if kind == *b"EXIF" {
+            let mut payload = Vec::new();
+            riff.by_ref().take(size).read_to_end(&mut payload)?;
+            if payload.len() as u64 != size {
+                return Err(exif::Error::InvalidFormat("Truncated WebP EXIF chunk"));
+            }
+            if payload.starts_with(b"Exif\0\0") {
+                payload.drain(..6);
+            }
+            return Ok(payload);
+        }
+        // Odd-length chunks are padded to an even boundary.
+        let skip = size + size % 2;
+        if std::io::copy(&mut riff.by_ref().take(skip), &mut std::io::sink())? != skip {
+            return Err(exif::Error::InvalidFormat("Truncated WebP chunk"));
+        }
+    }
+    Err(exif::Error::NotFound("WebP"))
+}
+
 fn read_exif_time(
-    mut file: &mut File,
+    file: &mut (impl Read + Seek),
     size: u64,
     timezone: Timezone,
     warnings: &mut Vec<String>,
@@ -618,23 +705,32 @@ fn read_exif_time(
     // Restrict very large TIFFs to a bounded prefix; their IFDs are usually near
     // the front. Fields outside that prefix are unavailable, with a visible warning.
     const METADATA_READ_LIMIT: u64 = 64 * 1024 * 1024;
-    let mut signature = [0u8; 4];
-    let is_tiff = if size >= 4 {
-        file.read_exact(&mut signature)?;
-        signature == *b"II\x2a\x00" || signature == *b"MM\x00\x2a"
-    } else {
-        false
+    let mut limited = ReadBudget {
+        inner: file,
+        file_size: size,
+        remaining: METADATA_READ_LIMIT,
+        hit: false,
     };
-    file.seek(SeekFrom::Start(0))?;
+    let mut input = BufReader::new(&mut limited);
+    let mut signature = [0u8; 4];
+    if size >= 4 {
+        input.read_exact(&mut signature)?;
+        if signature != *b"RIFF" {
+            input.seek_relative(-4)?;
+        }
+    }
+    let is_tiff = signature == *b"II\x2a\x00" || signature == *b"MM\x00\x2a";
     let parsed = if is_tiff && size > METADATA_READ_LIMIT {
         let mut prefix = Vec::new();
-        let mut limited = ReadBudget { inner: &mut file, remaining: METADATA_READ_LIMIT, hit: false };
-        limited.read_to_end(&mut prefix)?;
+        input.read_to_end(&mut prefix)?;
         warnings.push("TIFF EXIF parsing limited to the first 64 MiB; metadata beyond that limit is unavailable".to_owned());
         reader.read_raw(prefix)
     } else {
-        let mut limited = ReadBudget { inner: &mut file, remaining: METADATA_READ_LIMIT, hit: false };
-        let parsed = reader.read_from_container(&mut BufReader::new(&mut limited));
+        let parsed = if signature == *b"RIFF" {
+            webp_exif(input).and_then(|payload| reader.read_raw(payload))
+        } else {
+            reader.read_from_container(&mut input)
+        };
         if limited.hit {
             warnings.push("EXIF parsing reached its 64 MiB read budget; metadata beyond that limit is unavailable".to_owned());
         }
@@ -1106,6 +1202,43 @@ mod tests {
     }
 
     #[test]
+    fn windows_identity_survives_history_and_distinguishes_identical_files() {
+        let mut record = serde_json::json!({
+            "size": 42,
+            "sha256": "same digest",
+            "modified_secs": 1700000000,
+            "modified_nanos": 0,
+            "device": null,
+            "inode": null,
+            "windows_id": {"extended": {"volume": u64::MAX, "index": vec![0u8; 16]}}
+        });
+        let original: Fingerprint = serde_json::from_value(record.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&original).unwrap(), record);
+        record["windows_id"]["extended"]["index"][15] = 1.into();
+        let replaced: Fingerprint = serde_json::from_value(record).unwrap();
+        assert_ne!(original, replaced);
+        assert!(!original.matches_current(replaced));
+    }
+
+    #[test]
+    fn legacy_windows_history_compares_all_original_fields() {
+        let mut record = serde_json::json!({
+            "size": 42, "sha256": "same digest",
+            "modified_secs": 1700000000, "modified_nanos": 0,
+            "device": null, "inode": null
+        });
+        let legacy: Fingerprint = serde_json::from_value(record.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&legacy).unwrap(), record);
+        record["windows_id"] = serde_json::json!({"basic": {"volume": 1, "index": u64::MAX}});
+        let mut current: Fingerprint = serde_json::from_value(record.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&current).unwrap(), record);
+        assert!(legacy.matches_current(current.clone()));
+        assert!(!current.matches_current(legacy.clone()));
+        current.modified_nanos += 100;
+        assert!(!legacy.matches_current(current));
+    }
+
+    #[test]
     fn persistent_fingerprint_survives_rename_but_detects_mtime_change() {
         let dir = tempdir().unwrap();
         let first = dir.path().join("first.jpg");
@@ -1199,6 +1332,7 @@ mod tests {
     fn metadata_read_budget_stops_reads_and_is_not_reset_by_seek() {
         let mut limited = ReadBudget {
             inner: std::io::Cursor::new(b"12345"),
+            file_size: 5,
             remaining: 3,
             hit: false,
         };
@@ -1206,8 +1340,49 @@ mod tests {
         limited.read_to_end(&mut output).unwrap();
         assert_eq!(output, b"123");
         assert!(limited.hit);
+        for position in [SeekFrom::Start(6), SeekFrom::Current(3), SeekFrom::End(-6)] {
+            assert_eq!(
+                limited.seek(position).unwrap_err().kind(),
+                std::io::ErrorKind::UnexpectedEof
+            );
+            assert_eq!(limited.inner.position(), 3);
+        }
+        assert_eq!(limited.seek(SeekFrom::End(0)).unwrap(), 5);
         limited.seek(SeekFrom::Start(0)).unwrap();
         assert_eq!(limited.read(&mut [0u8; 1]).unwrap(), 0);
+    }
+
+    #[test]
+    fn in_bounds_heic_seek_errors_abort_instead_of_using_mtime() {
+        use std::io::{Cursor, Error, ErrorKind};
+
+        struct BrokenSeek(Cursor<&'static [u8]>);
+
+        impl Read for BrokenSeek {
+            fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+                self.0.read(buffer)
+            }
+        }
+
+        impl Seek for BrokenSeek {
+            fn seek(&mut self, _: SeekFrom) -> std::io::Result<u64> {
+                Err(ErrorKind::InvalidInput.into())
+            }
+        }
+
+        let bytes = include_bytes!("../tests/fixtures/exif.heic");
+        let mut input = BrokenSeek(Cursor::new(bytes));
+        let error = read_exif_time(
+            &mut input,
+            bytes.len() as u64,
+            Timezone::Utc,
+            &mut Vec::new(),
+        )
+        .unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<Error>().unwrap().kind(),
+            ErrorKind::InvalidInput
+        );
     }
 
     #[test]
@@ -1240,6 +1415,84 @@ mod tests {
         assert_eq!(
             *reports.lock().unwrap(),
             (0..=19).map(|done| (done, 19)).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn discovery_opens_only_eligible_directories_once() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        for name in [
+            ".GiT",
+            ".hizuke",
+            ".IMGRENAME",
+            "album/.git",
+            "album/sub",
+            "managed/.HIZUKE",
+            "managed/sub",
+        ] {
+            fs::create_dir_all(root.join(name)).unwrap();
+            fs::write(root.join(name).join("inside.jpg"), b"image").unwrap();
+        }
+        for name in [
+            "z.jpg",
+            "album/z.jpg",
+            "a.jpg",
+            "album.jpg",
+            "managed/a.jpg",
+        ] {
+            fs::write(root.join(name), b"image").unwrap();
+        }
+
+        // Record directory opens directly. File counts alone cannot detect
+        // eager enumeration of children that are later discarded.
+        let visit = |recursive| {
+            let mut opened = Vec::new();
+            let (scan, files) = discover(root, recursive, |path| {
+                opened.push(path.strip_prefix(root).unwrap().to_owned());
+                fs::read_dir(path)
+            })
+            .unwrap();
+            (opened, files, scan.skipped_directories)
+        };
+        let (opened, files, skipped) = visit(false);
+        assert_eq!(opened, [Path::new("")]);
+        assert_eq!(files, ["a.jpg", "album.jpg", "z.jpg"].map(Path::new));
+        assert_eq!(skipped, 0);
+
+        let (opened, files, skipped) = visit(true);
+        assert_eq!(opened, ["", "album", "album/sub", "managed"].map(Path::new));
+        assert_eq!(
+            files,
+            [
+                "a.jpg",
+                "album/sub/inside.jpg",
+                "album/z.jpg",
+                "album.jpg",
+                "z.jpg",
+            ]
+            .map(Path::new)
+        );
+        assert_eq!(skipped, 1);
+    }
+
+    #[test]
+    fn discovery_propagates_directory_read_failures_when_recursing() {
+        let dir = tempdir().unwrap();
+        let child = dir.path().join("child");
+        fs::create_dir(&child).unwrap();
+        fs::write(dir.path().join("a.jpg"), b"image").unwrap();
+        let error = discover(dir.path(), true, |path| {
+            if path == child {
+                return Err(std::io::ErrorKind::PermissionDenied.into());
+            }
+            fs::read_dir(path)
+        })
+        .unwrap_err();
+        assert!(error.to_string().contains("child"));
+        assert_eq!(
+            error.downcast_ref::<std::io::Error>().unwrap().kind(),
+            std::io::ErrorKind::PermissionDenied
         );
     }
 

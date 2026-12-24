@@ -11,6 +11,14 @@ use tempfile::TempDir;
 
 const STAMP: &str = "2024-01-02 03.04.05";
 
+#[test]
+fn package_license_matches_the_bundled_gpl_version() {
+    let mut license = include_str!("../LICENSE").lines().map(str::trim);
+    assert_eq!(license.next(), Some("GNU GENERAL PUBLIC LICENSE"));
+    assert_eq!(license.next(), Some("Version 3, 29 June 2007"));
+    assert_eq!(env!("CARGO_PKG_LICENSE"), "GPL-3.0-only");
+}
+
 fn fixture(path: &Path, contents: &[u8]) {
     fs::write(path, contents).unwrap();
     let timestamp = chrono::DateTime::parse_from_rfc3339("2024-01-02T03:04:05Z")
@@ -427,6 +435,91 @@ fn recursion_is_opt_in_and_keeps_images_in_their_own_directories() {
 
 #[cfg(unix)]
 #[test]
+fn symlink_roots_are_refused_even_with_trailing_separators_and_dots() {
+    use std::os::unix::fs::symlink;
+
+    let directory = TempDir::new().unwrap();
+    let external = TempDir::new().unwrap();
+    fixture(&external.path().join("camera.jpg"), b"outside image");
+    symlink(external.path(), directory.path().join("link")).unwrap();
+    let before = snapshot(external.path());
+
+    for path in ["link", "link/", "link/.", "./link//././"] {
+        for command in ["preview", "apply", "history", "undo", "recover"] {
+            let mut args = vec![command, path];
+            if matches!(command, "apply" | "undo" | "recover") {
+                args.push("--yes");
+            }
+            let output = direct(&args, directory.path());
+            assert_eq!(output.status.code(), Some(1), "{args:?}: {output:?}");
+            assert!(String::from_utf8_lossy(&output.stderr).contains("symlink"));
+            assert_eq!(snapshot(external.path()), before);
+        }
+    }
+}
+
+#[test]
+fn git_roots_and_descendants_are_never_scanned_or_renamed() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    for name in [".git", "repo/.GiT"] {
+        let git = root.join(name);
+        let child = git.join("objects");
+        fs::create_dir_all(&child).unwrap();
+        fixture(&git.join("a.jpg"), b"git file");
+        fixture(&child.join("b.jpg"), b"nested git file");
+        let before = snapshot(root);
+        for directory in [&git, &child] {
+            for command in [&["preview", "--json"][..], &["apply", "-ry", "--json"]] {
+                let output = run(command, directory);
+                assert_eq!(output.status.code(), Some(1), "{output:?}");
+                let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+                assert!(json["error"]["message"].as_str().unwrap().contains(".git"));
+                assert_eq!(snapshot(root), before);
+            }
+        }
+    }
+    let media = root.join(".github");
+    fs::create_dir(&media).unwrap();
+    fixture(&media.join("photo.jpg"), b"ordinary folder");
+    successful(run(&["apply", "--yes"], &media));
+    assert!(!media.join("photo.jpg").exists());
+}
+
+#[test]
+fn existing_history_inside_git_remains_usable_for_restoration_only() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path().join("photos");
+    fs::create_dir(&root).unwrap();
+    fixture(&root.join("a.jpg"), b"old transaction");
+    successful(run(&["apply", "--yes"], &root));
+    // Simulate a collection processed by an earlier version.
+    let git = dir.path().join(".git");
+    fs::rename(root, &git).unwrap();
+    let before = snapshot(&git);
+    successful(run(&["history"], &git));
+    successful(run(&["undo", "--dry-run"], &git));
+    assert!(!run(&["apply", "--yes"], &git).status.success());
+    assert_eq!(snapshot(&git), before);
+    successful(run(&["undo", "--yes"], &git));
+    assert_eq!(fs::read(git.join("a.jpg")).unwrap(), b"old transaction");
+}
+
+#[test]
+fn real_directory_roots_accept_trailing_separators_dots_and_parents() {
+    let directory = TempDir::new().unwrap();
+    let root = directory.path();
+    fs::create_dir(root.join("child")).unwrap();
+    fixture(&root.join("camera.jpg"), b"inside image");
+    let expected = successful(run(&["preview", "--json"], root));
+    for path in [".", "./", "./child/../."] {
+        let preview = successful(direct(&["preview", path, "--json"], root));
+        assert_eq!(preview.stdout, expected.stdout);
+    }
+}
+
+#[cfg(unix)]
+#[test]
 fn symlink_images_and_directories_are_not_followed() {
     use std::os::unix::fs::symlink;
 
@@ -602,6 +695,41 @@ fn quiet_apply_suppresses_success_chatter_and_json_remains_machine_readable() {
 }
 
 #[test]
+fn json_writes_require_yes_but_dry_run_does_not() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    fixture(&root.join("camera.jpg"), b"photo");
+    let refuse = |command| {
+        let before = snapshot(root);
+        let output = direct(&["--json", command], root);
+        assert_eq!(output.status.code(), Some(1));
+        assert!(output.stderr.is_empty());
+        let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        let message = json["error"]["message"].as_str().unwrap();
+        assert!(
+            message.contains("--json") && message.contains("--yes"),
+            "{message}"
+        );
+        assert_eq!(snapshot(root), before);
+    };
+    refuse("apply");
+    refuse("rename");
+    successful(run(&["apply", "-n", "--json"], root));
+    assert!(!root.join(".hizuke").exists());
+    successful(run(&["apply", "-y", "--json"], root));
+    refuse("undo");
+    successful(run(&["undo", "-n", "--json"], root));
+    successful(run(&["undo", "-y", "--json"], root));
+    assert_eq!(fs::read(root.join("camera.jpg")).unwrap(), b"photo");
+
+    // No journal was published for this transaction.
+    fs::create_dir(root.join(".hizuke/transactions/unfinished")).unwrap();
+    refuse("recover");
+    successful(run(&["recover", "-n", "--json"], root));
+    successful(run(&["recover", "-y", "--json"], root));
+}
+
+#[test]
 fn bare_json_is_readonly_and_yes_json_returns_one_apply_result() {
     let directory = TempDir::new().unwrap();
     fixture(&directory.path().join("camera.jpg"), b"photo");
@@ -698,6 +826,87 @@ fn undo_preview_and_transaction_detail_do_not_change_images_or_journals() {
     assert_eq!(a, b);
     assert_eq!(a["entries"][0]["original"], "camera.jpg");
     assert_eq!(snapshot(directory.path()), before);
+}
+
+#[test]
+fn undo_dry_run_reports_conflicts_and_changes_but_history_stays_readable() {
+    let directory = TempDir::new().unwrap();
+    let root = directory.path();
+    let original = root.join("camera.jpg");
+    let renamed = format!("{STAMP}.jpg");
+    fixture(&original, b"photo");
+    let applied = successful(run(
+        &["apply", "--yes", "--timezone", "utc", "--json"],
+        root,
+    ));
+    let summary: serde_json::Value = serde_json::from_slice(&applied.stdout).unwrap();
+    let id = summary["transaction"].as_str().unwrap();
+    let check = |reason: &str, name: &str| {
+        let before = snapshot(root);
+        let preview = run(&["undo", "--dry-run", "--json"], root);
+        assert_eq!(preview.status.code(), Some(1));
+        let error: serde_json::Value = serde_json::from_slice(&preview.stdout).unwrap();
+        let message = error["error"]["message"].as_str().unwrap();
+        assert!(
+            message.contains(reason) && message.contains(name),
+            "{message}"
+        );
+        successful(run(&["history", "--transaction", id, "--json"], root));
+        assert_eq!(snapshot(root), before);
+    };
+
+    fixture(&original, b"unrelated");
+    check("occupied", "camera.jpg");
+    fs::rename(&original, root.join("unrelated.jpg")).unwrap();
+    let stage = root.join(format!(".hizuke/transactions/{id}/staging/0"));
+    fixture(&stage, b"occupied");
+    check("occupied", "staging");
+    fs::rename(&stage, root.join("external.jpg")).unwrap();
+    fixture(&root.join(&renamed), b"edits");
+    check("file changed", &renamed);
+}
+
+#[test]
+fn recover_ignores_a_missing_directory_for_an_unmoved_file() {
+    use hizuke::{engine, metadata, planner};
+
+    let directory = TempDir::new().unwrap();
+    let root = directory.path();
+    let original = root.join("a.jpg");
+    let child = root.join("z");
+    fs::create_dir(&child).unwrap();
+    fixture(&original, b"first");
+    fixture(&child.join("b.jpg"), b"second");
+    let scan = metadata::scan(root, true, metadata::Timezone::Utc).unwrap();
+    let plan = planner::build_plan(&scan, &[], &BTreeMap::new()).unwrap();
+
+    // The second move cannot start. Block automatic rollback of the first
+    // file until the unrelated occupant has been moved out of its way.
+    let result = engine::apply_with_progress(root, &plan.operations, &|done, _| {
+        if done == 1 {
+            fs::rename(&child, root.join("moved")).unwrap();
+            fixture(&original, b"unrelated");
+        }
+    });
+    assert!(result.is_err());
+    let before = snapshot(root);
+    let blocked = run(&["recover", "--dry-run"], root);
+    assert_eq!(blocked.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&blocked.stderr).contains("occupied"));
+    assert_eq!(snapshot(root), before);
+    fs::rename(&original, root.join("other.jpg")).unwrap();
+
+    let preview = successful(run(&["recover", "--dry-run", "--json"], root));
+    let detail: serde_json::Value = serde_json::from_slice(&preview.stdout).unwrap();
+    assert_eq!(detail["entries"].as_array().unwrap().len(), 1);
+    assert_eq!(detail["entries"][0]["original"], "a.jpg");
+    let recovered = successful(run(&["recover", "--yes", "--json"], root));
+    let summary: serde_json::Value = serde_json::from_slice(&recovered.stdout).unwrap();
+    assert_eq!(summary["restored"], 1);
+    assert_eq!(fs::read(original).unwrap(), b"first");
+    assert_eq!(fs::read(root.join("other.jpg")).unwrap(), b"unrelated");
+    assert_eq!(fs::read(root.join("moved/b.jpg")).unwrap(), b"second");
+    assert!(!child.exists());
 }
 
 #[test]

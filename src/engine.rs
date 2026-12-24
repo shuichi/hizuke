@@ -2,8 +2,8 @@
 //!
 //! Every image move has a write-ahead journal entry. Snapshots are immutable;
 //! publishing the next journal snapshot is itself an exclusive rename. Recovery
-//! first resolves the one possible in-flight move, then stages all files before
-//! restoring original paths. No image is deleted, including duplicate images.
+//! first resolves the one possible in-flight move, then stages finalized files
+//! before restoring original paths. No image is deleted, including duplicates.
 //!
 //! The advisory lock coordinates hizuke processes, not arbitrary writers.
 //! Fingerprints detect observed changes, but cannot stop another process from
@@ -14,14 +14,14 @@
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::metadata::{Fingerprint, fingerprint};
+use crate::metadata::{Fingerprint, Scan, fingerprint};
 
 pub const STATE_DIR: &str = ".hizuke";
 /// Storage compatibility only: reuse an existing legacy collection in place.
@@ -173,6 +173,17 @@ impl Store {
     fn open(root: &Path) -> Result<Self> {
         let root = canonical_root(root)?;
         let tree_lock = lock_tree(&root, false)?;
+        // Older versions allowed .git as a collection root. Keep those
+        // transactions restorable without starting a new collection there.
+        if in_git_directory(&root) {
+            let transactions = select_state_directory(&root)?.join("transactions");
+            verify_components(&root, &transactions, false)?;
+            ensure!(transactions.is_dir(), "no transaction history in .git");
+        }
+        Self::open_locked(root, tree_lock)
+    }
+
+    fn open_locked(root: PathBuf, tree_lock: TreeLock) -> Result<Self> {
         let state = select_state_directory(&root)?;
         check_ancestor_ownership(&root)?;
         ensure_directory(&state)?;
@@ -251,11 +262,16 @@ impl Store {
         let mut ids = Vec::new();
         for entry in fs::read_dir(&self.transactions)? {
             let entry = entry?;
-            let id = entry
-                .file_name()
-                .into_string()
-                .map_err(|_| anyhow::anyhow!("non-UTF-8 transaction directory"))?;
-            self.transaction(&id)?;
+            let id = entry.file_name().into_string().map_err(|_| {
+                anyhow::anyhow!("non-UTF-8 transaction directory: {:?}", entry.path())
+            })?;
+            // Finder metadata is not a journal. Never skip a directory or
+            // follow a symlink just because it has the same name.
+            if id == ".DS_Store" && entry.file_type()?.is_file() {
+                continue;
+            }
+            self.transaction(&id)
+                .with_context(|| format!("invalid transaction entry: {:?}", entry.path()))?;
             ids.push(id);
         }
         ids.sort();
@@ -317,7 +333,9 @@ impl Store {
             journal.version == 1 && journal.id == id && journal.revision == revision,
             "journal identity/version does not match its path"
         );
-        validate_operations(&journal.operations)?;
+        // Existing transactions can predate the .git exclusion. Keep the
+        // original path safety checks so those operations remain reversible.
+        validate_operations(&journal.operations, validate_relative)?;
         let mut counts = LocationCounts::new(&journal.locations);
         validate_journal_state(&journal, &counts)?;
         ensure!(
@@ -384,6 +402,14 @@ impl Store {
 
     fn save(&self, journal: &mut Journal) -> Result<()> {
         let directory = self.transaction(&journal.id)?;
+        // A previous save may have published its snapshot but failed to sync
+        // the directory or HEAD. Repair that gap (or upgrade legacy history)
+        // first: load() can safely accept only one unwitnessed new revision.
+        if journal.witnessed_revision < journal.revision {
+            sync_directory(&directory)?;
+            append_witnesses(&directory, journal.witnessed_revision, journal.revision)?;
+            journal.witnessed_revision = journal.revision;
+        }
         let revision = journal
             .revision
             .checked_add(1)
@@ -463,7 +489,7 @@ impl Store {
             path.display()
         );
         ensure!(
-            &fingerprint(path)? == expected,
+            expected.matches_current(fingerprint(path)?),
             "file changed since planning; preserved without modification: {}",
             path.display()
         );
@@ -507,8 +533,17 @@ impl Store {
     }
 
     fn resolve_pending(&self, journal: &mut Journal) -> Result<()> {
+        if self.resolve_pending_in_memory(journal)? {
+            self.save(journal)?;
+        }
+        Ok(())
+    }
+
+    /// The read-only preview uses the same location checks as recovery but
+    /// discards the resolution. Only the writer may publish a journal event.
+    fn resolve_pending_in_memory(&self, journal: &mut Journal) -> Result<bool> {
         let Some(pending) = journal.pending.clone() else {
-            return Ok(());
+            return Ok(false);
         };
         let source = self.location(journal, pending.index, pending.from)?;
         let target = self.location(journal, pending.index, pending.to)?;
@@ -537,23 +572,39 @@ impl Store {
             location: journal.locations[pending.index],
         });
         journal.pending = None;
-        self.save(journal)
+        Ok(true)
     }
 
     fn verify_restorable(&self, journal: &Journal) -> Result<()> {
+        // Pending moves must be resolved first. An original that never moved
+        // (or was already restored) is neither a source nor a destination here.
+        ensure!(journal.pending.is_none(), "unresolved journal move");
+        let remaining = (0..journal.operations.len())
+            .filter(|&index| journal.locations[index] != Location::Original);
+        // A missing staging directory can be recreated by the writer. If it
+        // exists, the temporary destinations for finalized files must be free.
+        let has_staging = exists(&self.transaction(&journal.id)?.join("staging"))?;
         let mut occupied = HashSet::new();
-        for index in 0..journal.operations.len() {
+        for index in remaining.clone() {
             crate::control::check_cancelled()?;
             let operation = &journal.operations[index];
             check_nested_ownership(&self.root, &self.root.join(&operation.source))?;
             if let Some(target) = &operation.target {
                 check_nested_ownership(&self.root, &self.root.join(target))?;
             }
+            if has_staging && journal.locations[index] == Location::Final {
+                let staged = self.location(journal, index, Location::Staged)?;
+                ensure!(
+                    !exists(&staged)?,
+                    "staging path is occupied; nothing overwritten: {}",
+                    staged.display()
+                );
+            }
             let path = self.location(journal, index, journal.locations[index])?;
             self.check_file(&path, &operation.expected)?;
             occupied.insert(path);
         }
-        for index in 0..journal.operations.len() {
+        for index in remaining {
             let original = self.location(journal, index, Location::Original)?;
             ensure!(
                 !exists(&original)? || occupied.contains(&original),
@@ -570,15 +621,20 @@ impl Store {
         let directory = self.transaction(&journal.id)?;
         ensure_directory(&directory.join("staging"))?;
         ensure_directory(&directory.join("duplicates"))?;
-        // Check every item and all original destinations before moving any file.
+        // Check all remaining sources and destinations before moving any file.
         self.verify_restorable(journal)?;
         journal.status = Status::Recovering;
         self.save(journal)?;
+        // Break cycles without retrying the failed move of an untouched original.
         for index in 0..journal.operations.len() {
-            self.move_file(journal, index, Location::Staged)?;
+            if journal.locations[index] == Location::Final {
+                self.move_file(journal, index, Location::Staged)?;
+            }
         }
         for index in 0..journal.operations.len() {
-            self.move_file(journal, index, Location::Original)?;
+            if journal.locations[index] == Location::Staged {
+                self.move_file(journal, index, Location::Original)?;
+            }
         }
         journal.status = if journal.intent == Intent::Undo {
             Status::Undone
@@ -589,9 +645,62 @@ impl Store {
     }
 }
 
-/// Apply the entire plan or preserve a recoverable journal on failure.
+/// Apply standalone operations. For plans depending on unchanged files, use
+/// [`prepare_apply`] and [`apply_prepared`] to protect those files too.
 pub fn apply(root: &Path, operations: &[Operation]) -> Result<Option<String>> {
     apply_with_progress(root, operations, &|_, _| {})
+}
+
+/// Holds the collection lock until the approved operations have finished.
+#[must_use = "pass the prepared operations to apply_prepared to make changes"]
+pub struct PreparedApply<'a> {
+    store: Store,
+    operations: &'a [Operation],
+}
+
+fn verify_source(root: &Path, relative: &Path, expected: &Fingerprint) -> Result<()> {
+    crate::control::check_cancelled()?;
+    let path = root.join(relative);
+    check_nested_ownership(root, &path)?;
+    verify_components(root, &path, false)?;
+    ensure!(
+        fingerprint(&path)? == *expected,
+        "file changed since scanning: {relative:?}; no files were changed"
+    );
+    Ok(())
+}
+
+/// Recheck all scanned files, including keepers that need no rename.
+pub fn prepare_apply<'a>(
+    scan: &Scan,
+    operations: &'a [Operation],
+    progress: &dyn Fn(usize, usize),
+) -> Result<PreparedApply<'a>> {
+    crate::control::check_cancelled()?;
+    let mut unchecked = validate_operations(operations, validate_media_path)?;
+    let root = canonical_media_root(&scan.root)?;
+    // A keeper with a correct name is absent from operations. Another hizuke
+    // instance must not archive it between this check and our final move.
+    let tree_lock = lock_tree(&root, false)?;
+    for (index, image) in scan.images.iter().enumerate() {
+        validate_media_path(&image.path)?;
+        if let Some(expected) = unchecked.remove(image.path.as_path()) {
+            ensure!(
+                expected == &image.fingerprint,
+                "operation does not match the scan: {:?}",
+                image.path
+            );
+        }
+        verify_source(&root, &image.path, &image.fingerprint)?;
+        progress(index + 1, scan.images.len());
+    }
+    ensure!(unchecked.is_empty(), "plan contains an unscanned source");
+    // Do not create .hizuke for a scan that went stale during confirmation.
+    crate::control::check_cancelled()?;
+    Ok(PreparedApply {
+        store: Store::open_locked(root, tree_lock)?,
+        operations,
+    })
 }
 
 pub fn apply_with_progress(
@@ -600,8 +709,27 @@ pub fn apply_with_progress(
     progress: &dyn Fn(usize, usize),
 ) -> Result<Option<String>> {
     crate::control::check_cancelled()?;
-    validate_operations(operations)?;
-    let store = Store::open(root)?;
+    validate_operations(operations, validate_media_path)?;
+    let root = canonical_media_root(root)?;
+    let tree_lock = lock_tree(&root, false)?;
+    for operation in operations {
+        verify_source(&root, &operation.source, &operation.expected)?;
+    }
+    apply_prepared(
+        PreparedApply {
+            store: Store::open_locked(root, tree_lock)?,
+            operations,
+        },
+        progress,
+    )
+}
+
+/// Consume the prepared operations without releasing the lock between phases.
+pub fn apply_prepared(
+    prepared: PreparedApply<'_>,
+    progress: &dyn Fn(usize, usize),
+) -> Result<Option<String>> {
+    let PreparedApply { store, operations } = prepared;
     store.assert_finished()?;
     if operations.is_empty() {
         return Ok(None);
@@ -619,12 +747,19 @@ pub fn apply_with_progress(
         crate::control::check_cancelled()?;
         let source = store.root.join(&operation.source);
         check_nested_ownership(&store.root, &source)?;
-        store.check_file(&source, &operation.expected)?;
+        // Preparation already verified every source under this same lock.
+        // Check identity again before creating the journal, without rehashing.
+        verify_components(&store.root, &source, false)?;
+        ensure!(
+            operation.expected.matches_metadata(&source)?,
+            "file changed since planning; preserved without modification: {}",
+            source.display()
+        );
         #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt;
             ensure!(
-                fs::symlink_metadata(&source)?.dev() == fs::metadata(&store.transactions)?.dev(),
+                operation.expected.device == Some(fs::metadata(&store.transactions)?.dev()),
                 "file is on another filesystem; transactions require one filesystem: {}",
                 source.display()
             );
@@ -678,6 +813,13 @@ pub fn apply_with_progress(
         for index in 0..operations.len() {
             store.move_file(&mut journal, index, Location::Final)?;
             progress(operations.len() + index + 1, total);
+        }
+        // Earlier destinations can change while the remaining files move.
+        // Recheck both visible files and archived duplicates before committing.
+        for (index, operation) in operations.iter().enumerate() {
+            crate::control::check_cancelled()?;
+            let path = store.location(&journal, index, Location::Final)?;
+            store.check_file(&path, &operation.expected)?;
         }
         journal.status = Status::Committed;
         store.save(&mut journal)
@@ -799,18 +941,44 @@ pub fn history(root: &Path) -> Result<Vec<TransactionSummary>> {
         .collect()
 }
 
-/// Read a concrete restoration preview without modifying state or image files.
+/// Read the full transaction, including files already at their original paths.
 pub fn inspect(root: &Path, id: &str) -> Result<TransactionDetail> {
+    transaction_detail(root, id, false)
+}
+
+/// Resolve interrupted moves and check the remaining files without writes.
+pub fn preview_restore(root: &Path, id: &str) -> Result<TransactionDetail> {
+    transaction_detail(root, id, true)
+}
+
+fn transaction_detail(root: &Path, id: &str, preview: bool) -> Result<TransactionDetail> {
     let store = Store::open_readonly(root)?.context("this directory has no transaction history")?;
-    let Some(journal) = store.load(id)? else {
+    let Some(mut journal) = store.load(id)? else {
         return Ok(TransactionDetail {
             id: id.to_owned(),
             status: "preparing".into(),
             entries: Vec::new(),
         });
     };
+    if preview {
+        if journal.status == Status::Committed {
+            store.assert_finished()?;
+        } else {
+            ensure!(
+                journal.status.incomplete(),
+                "transaction {id} is already restored"
+            );
+        }
+        store.resolve_pending_in_memory(&mut journal)?;
+        store.verify_restorable(&journal)?;
+    }
     let mut entries = Vec::with_capacity(journal.operations.len());
     for (index, operation) in journal.operations.iter().enumerate() {
+        // An untouched file's parent may no longer exist. Its path is not
+        // needed to restore other files, even for the CLI's read-only preview.
+        if preview && journal.locations[index] == Location::Original {
+            continue;
+        }
         let current = store.location(&journal, index, journal.locations[index])?;
         let alternate = journal
             .pending
@@ -1056,7 +1224,27 @@ fn validate_transition(journal: &Journal, event: &Event, counts: &LocationCounts
     Ok(())
 }
 
+fn in_git_directory(path: &Path) -> bool {
+    path.components().any(|component| {
+        component
+            .as_os_str()
+            .eq_ignore_ascii_case(std::ffi::OsStr::new(".git"))
+    })
+}
+
+pub(crate) fn canonical_media_root(root: &Path) -> Result<PathBuf> {
+    let root = canonical_root(root)?;
+    ensure!(
+        !in_git_directory(&root),
+        "refusing to scan or rename files in .git: {root:?}"
+    );
+    Ok(root)
+}
+
 fn canonical_root(root: &Path) -> Result<PathBuf> {
+    // A trailing separator or "/." makes the OS follow a directory symlink
+    // even for symlink_metadata. Strip those suffixes without resolving "..".
+    let root = root.components().as_path();
     let metadata = fs::symlink_metadata(root)
         .with_context(|| format!("cannot inspect directory {}", root.display()))?;
     ensure!(
@@ -1064,14 +1252,16 @@ fn canonical_root(root: &Path) -> Result<PathBuf> {
         "root must be a real directory, not a symlink: {}",
         root.display()
     );
-    let root = root.canonicalize()?;
+    let root = root
+        .canonicalize()
+        .with_context(|| format!("cannot resolve directory {root:?}"))?;
     ensure!(root.to_str().is_some(), "root path must be valid UTF-8");
     ensure!(
         !root.components().any(|component| component
             .as_os_str()
             .to_str()
             .is_some_and(is_state_dir_name)),
-        "root cannot enter a reserved state directory ({STATE_DIR} or {LEGACY_STATE_DIR})"
+        "root cannot enter a reserved hizuke state directory ({STATE_DIR} or {LEGACY_STATE_DIR})"
     );
     Ok(root)
 }
@@ -1253,18 +1443,23 @@ fn select(
     bail!("{empty}")
 }
 
-fn validate_operations(operations: &[Operation]) -> Result<()> {
-    let mut sources = HashSet::new();
+fn validate_operations(
+    operations: &[Operation],
+    validate_path: impl Fn(&Path) -> Result<()>,
+) -> Result<HashMap<&Path, &Fingerprint>> {
+    let mut sources = HashMap::new();
     let mut targets = HashSet::new();
     for operation in operations {
-        validate_relative(&operation.source)?;
+        validate_path(&operation.source)?;
         ensure!(
-            sources.insert(&operation.source),
+            sources
+                .insert(operation.source.as_path(), &operation.expected)
+                .is_none(),
             "source appears twice in plan: {}",
             operation.source.display()
         );
         if let Some(target) = &operation.target {
-            validate_relative(target)?;
+            validate_path(target)?;
             ensure!(
                 targets.insert(target),
                 "destination appears twice in plan: {}",
@@ -1272,6 +1467,15 @@ fn validate_operations(operations: &[Operation]) -> Result<()> {
             );
         }
     }
+    Ok(sources)
+}
+
+fn validate_media_path(path: &Path) -> Result<()> {
+    validate_relative(path)?;
+    ensure!(
+        !in_git_directory(path),
+        "image path cannot enter .git: {path:?}"
+    );
     Ok(())
 }
 
@@ -1643,14 +1847,65 @@ mod tests {
         assert_eq!(history(root.path()).unwrap()[0].status, "committed");
     }
 
+    #[cfg(any(windows, unix))]
+    #[test]
+    fn same_bytes_and_mtime_cannot_hide_replacement_after_scan_or_before_undo() {
+        use crate::metadata::{Timezone, scan};
+
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        let replace = |name: &str| {
+            // Keep the original under another name to rule out ID reuse.
+            let path = root.join(name);
+            let modified = fs::metadata(&path).unwrap().modified().unwrap();
+            fs::rename(&path, root.join(format!("{name}.old"))).unwrap();
+            put(root, name, b"identical");
+            filetime::set_file_mtime(&path, filetime::FileTime::from_system_time(modified))
+                .unwrap();
+            assert_eq!(fs::metadata(&path).unwrap().modified().unwrap(), modified);
+        };
+
+        put(root, "a.jpg", b"identical");
+        let scanned = scan(root, false, Timezone::Utc).unwrap();
+        let op = operation(root, "a.jpg", Some("b.jpg"));
+        replace("a.jpg");
+        assert!(prepare_apply(&scanned, &[op], &|_, _| {}).is_err());
+        assert!(!root.join(STATE_DIR).exists());
+
+        // Replacement after the full read must still be caught before
+        // creating a journal or moving any files.
+        let scanned = scan(root, false, Timezone::Utc).unwrap();
+        let operations = [operation(root, "a.jpg", Some("b.jpg"))];
+        let prepared = prepare_apply(&scanned, &operations, &|_, _| {}).unwrap();
+        fs::rename(root.join("a.jpg.old"), root.join("previous")).unwrap();
+        replace("a.jpg");
+        assert!(apply_prepared(prepared, &|_, _| {}).is_err());
+        assert_eq!(bytes(root, "a.jpg"), b"identical");
+        assert!(!root.join("b.jpg").exists());
+        assert!(history(root).unwrap().is_empty());
+
+        let id = apply(root, &[operation(root, "a.jpg", Some("b.jpg"))])
+            .unwrap()
+            .unwrap();
+        replace("b.jpg");
+        assert!(undo(root, Some(&id)).is_err());
+        assert_eq!(history(root).unwrap()[0].status, "committed");
+        assert!(!root.join("a.jpg").exists());
+        assert_eq!(bytes(root, "b.jpg"), b"identical");
+    }
+
     fn interrupted(root: &Path, did_move: bool) -> String {
+        interrupted_from(root, "a.jpg", did_move)
+    }
+
+    fn interrupted_from(root: &Path, source: &str, did_move: bool) -> String {
         let store = Store::open(root).unwrap();
         let id = unique_id();
         let directory = store.transactions.join(&id);
         fs::create_dir(&directory).unwrap();
         ensure_directory(&directory.join("staging")).unwrap();
         ensure_directory(&directory.join("duplicates")).unwrap();
-        let operation = operation(root, "a.jpg", Some("b.jpg"));
+        let operation = operation(root, source, Some("b.jpg"));
         let mut journal = Journal {
             version: 1,
             revision: 0,
@@ -1670,9 +1925,104 @@ mod tests {
         };
         store.save(&mut journal).unwrap();
         if did_move {
-            rename_no_replace(&root.join("a.jpg"), &directory.join("staging/0")).unwrap();
+            rename_no_replace(&root.join(source), &directory.join("staging/0")).unwrap();
         }
         id
+    }
+
+    #[test]
+    fn older_api_journals_with_relative_git_paths_remain_recoverable() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        fs::create_dir(root.join(".git")).unwrap();
+        put(root, ".git/a.jpg", b"original");
+        put(root, "other.jpg", b"other");
+        for op in [
+            operation(root, ".git/a.jpg", Some("b.jpg")),
+            operation(root, "other.jpg", Some(".git/b.jpg")),
+        ] {
+            assert!(apply(root, &[op]).is_err());
+        }
+        assert!(!root.join(STATE_DIR).exists());
+        let id = interrupted_from(root, ".git/a.jpg", true);
+        assert_eq!(history(root).unwrap()[0].status, "applying");
+        assert_eq!(preview_restore(root, &id).unwrap().entries.len(), 1);
+        recover(root, Some(&id)).unwrap();
+        assert_eq!(bytes(root, ".git/a.jpg"), b"original");
+        assert_eq!(bytes(root, "other.jpg"), b"other");
+    }
+
+    #[test]
+    fn git_collection_only_allows_existing_history_to_be_restored() {
+        let dir = TempDir::new().unwrap();
+        let git = dir.path().join(".git");
+        let root = git.join("objects");
+        fs::create_dir_all(&root).unwrap();
+        put(&root, "a.jpg", b"original");
+        let op = operation(&root, "a.jpg", Some("b.jpg"));
+        assert!(apply(&root, std::slice::from_ref(&op)).is_err());
+        assert!(recover(&root, None).is_err());
+        assert!(undo(&root, None).is_err());
+        assert!(!root.join(STATE_DIR).exists());
+
+        // Move an older, interrupted collection into the excluded tree.
+        let outside = dir.path().join("outside");
+        fs::rename(&root, &outside).unwrap();
+        let id = interrupted(&outside, true);
+        fs::rename(&outside, &root).unwrap();
+        assert!(apply(&root, &[op]).is_err());
+        assert_eq!(preview_restore(&root, &id).unwrap().entries.len(), 1);
+        recover(&root, Some(&id)).unwrap();
+        assert_eq!(bytes(&root, "a.jpg"), b"original");
+        assert_eq!(history(&root).unwrap()[0].status, "rolled_back");
+    }
+
+    #[test]
+    fn undo_preview_waits_for_an_unfinished_transaction_like_undo() {
+        let root = TempDir::new().unwrap();
+        let root = root.path();
+        put(root, "x.jpg", b"first");
+        let id = apply(root, &[operation(root, "x.jpg", Some("y.jpg"))])
+            .unwrap()
+            .unwrap();
+        put(root, "a.jpg", b"second");
+        let blocked_by = interrupted(root, true);
+        assert_eq!(inspect(root, &id).unwrap().status, "committed");
+        let error = preview_restore(root, &id).unwrap_err();
+        assert!(error.to_string().contains(&blocked_by), "{error:#}");
+        recover(root, Some(&blocked_by)).unwrap();
+        assert_eq!(preview_restore(root, &id).unwrap().entries.len(), 1);
+    }
+
+    #[test]
+    fn preview_resolves_interrupted_moves_without_updating_the_journal() {
+        for did_move in [false, true] {
+            let root = TempDir::new().unwrap();
+            put(root.path(), "a.jpg", b"original");
+            let id = interrupted(root.path(), did_move);
+            let directory = root.path().join(format!("{STATE_DIR}/transactions/{id}"));
+            let head = fs::read(directory.join("HEAD")).unwrap();
+            let count = fs::read_dir(&directory).unwrap().count();
+            if did_move {
+                put(root.path(), "a.jpg", b"external file");
+                let error = preview_restore(root.path(), &id).unwrap_err();
+                assert!(error.to_string().contains("occupied"), "{error:#}");
+                fs::rename(root.path().join("a.jpg"), root.path().join("external.jpg")).unwrap();
+            }
+            let detail = preview_restore(root.path(), &id).unwrap();
+            assert_eq!(detail.entries.len(), usize::from(did_move));
+            if did_move {
+                assert!(detail.entries[0].current.ends_with("staging/0"));
+                assert!(detail.entries[0].alternate.is_none());
+            }
+            let recorded = inspect(root.path(), &id).unwrap();
+            assert_eq!(recorded.entries[0].current, Path::new("a.jpg"));
+            assert!(recorded.entries[0].alternate.is_some());
+            assert_eq!(fs::read_dir(&directory).unwrap().count(), count);
+            assert_eq!(fs::read(directory.join("HEAD")).unwrap(), head);
+            recover(root.path(), Some(&id)).unwrap();
+            assert_eq!(bytes(root.path(), "a.jpg"), b"original");
+        }
     }
 
     #[test]
@@ -1723,6 +2073,58 @@ mod tests {
         recover(root.path(), Some(&id)).unwrap();
         assert_eq!(bytes(root.path(), "a.jpg"), b"original");
         assert_eq!(bytes(root.path(), "external.jpg"), b"new external file");
+    }
+
+    #[test]
+    fn recovery_does_not_retry_a_failed_move_from_the_original_path() {
+        let root = TempDir::new().unwrap();
+        put(root.path(), "a.jpg", b"original");
+        let id = interrupted(root.path(), false);
+        // Block another attempt to stage the file without depending on OS permissions.
+        let staging = format!("{STATE_DIR}/transactions/{id}/staging/0");
+        put(root.path(), &staging, b"unrelated");
+
+        recover(root.path(), Some(&id)).unwrap();
+        assert_eq!(bytes(root.path(), "a.jpg"), b"original");
+        assert_eq!(bytes(root.path(), &staging), b"unrelated");
+        assert_eq!(history(root.path()).unwrap()[0].status, "rolled_back");
+    }
+
+    #[test]
+    fn rollback_restores_staged_files_when_an_unmoved_original_changes() {
+        let root = TempDir::new().unwrap();
+        put(root.path(), "a.jpg", b"first");
+        put(root.path(), "b.jpg", b"second");
+        let operations = [
+            operation(root.path(), "a.jpg", Some("first.jpg")),
+            operation(root.path(), "b.jpg", Some("second.jpg")),
+        ];
+        let result = apply_with_progress(root.path(), &operations, &|done, _| {
+            if done == 1 {
+                assert!(!root.path().join("a.jpg").exists());
+                put(root.path(), "b.jpg", b"edited in place");
+            }
+        });
+
+        assert!(result.is_err());
+        assert_eq!(bytes(root.path(), "a.jpg"), b"first");
+        assert_eq!(bytes(root.path(), "b.jpg"), b"edited in place");
+        assert_eq!(history(root.path()).unwrap()[0].status, "rolled_back");
+    }
+
+    #[test]
+    fn recovery_still_requires_an_identifiable_file_for_a_pending_move() {
+        let root = TempDir::new().unwrap();
+        put(root.path(), "a.jpg", b"original");
+        let id = interrupted(root.path(), false);
+        put(root.path(), "a.jpg", b"changed during an unresolved move");
+
+        assert!(recover(root.path(), Some(&id)).is_err());
+        assert_eq!(
+            bytes(root.path(), "a.jpg"),
+            b"changed during an unresolved move"
+        );
+        assert_eq!(history(root.path()).unwrap()[0].status, "applying");
     }
 
     #[test]
@@ -1789,6 +2191,9 @@ mod tests {
             store.save(&mut journal).unwrap();
             rename_no_replace(&directory.join("staging/0"), &root.path().join("b.jpg")).unwrap();
         }
+        let detail = preview_restore(root.path(), &id).unwrap();
+        assert_eq!(detail.entries.len(), 2);
+        assert_eq!(detail.entries[0].current, Path::new("b.jpg"));
         recover(root.path(), Some(&id)).unwrap();
         assert_eq!(bytes(root.path(), "a.jpg"), b"one");
         assert_eq!(bytes(root.path(), "b.jpg"), b"two");
@@ -1839,6 +2244,48 @@ mod tests {
                 .count(),
             0
         );
+    }
+
+    #[test]
+    fn finder_metadata_does_not_block_history_apply_undo_or_recovery() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        put(root, "a.jpg", b"original");
+        let id = interrupted(root, true);
+        let metadata = root.join(STATE_DIR).join("transactions").join(".DS_Store");
+        fs::write(&metadata, b"Finder metadata").unwrap();
+
+        let records = history(root).unwrap();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].id, id);
+        assert_eq!(recover(root, None).unwrap(), id);
+        let op = operation(root, "a.jpg", Some("b.jpg"));
+        let next = apply(root, &[op]).unwrap().unwrap();
+        assert_eq!(undo(root, None).unwrap(), next);
+        assert_eq!(bytes(root, "a.jpg"), b"original");
+        assert_eq!(fs::read(metadata).unwrap(), b"Finder metadata");
+    }
+
+    #[test]
+    fn unexpected_transaction_entries_are_reported_with_their_paths() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        let transactions = Store::open(root).unwrap().transactions;
+        let unexpected = transactions.join("unexpected.txt");
+        fs::write(&unexpected, b"unknown").unwrap();
+        let error = history(root).unwrap_err();
+        assert!(format!("{error:#}").contains("unexpected.txt"), "{error:#}");
+        fs::remove_file(&unexpected).unwrap();
+
+        let metadata = transactions.join(".DS_Store");
+        fs::create_dir(&metadata).unwrap();
+        assert!(history(root).is_err());
+        #[cfg(unix)]
+        {
+            fs::remove_dir(&metadata).unwrap();
+            std::os::unix::fs::symlink(root.join(STATE_DIR).join("lock"), &metadata).unwrap();
+            assert!(history(root).is_err());
+        }
     }
 
     #[test]
@@ -2006,6 +2453,37 @@ mod tests {
         assert!(history(root.path()).is_err());
         assert!(undo(root.path(), Some(&id)).is_err());
         assert_eq!(bytes(root.path(), "b.jpg"), b"original");
+    }
+
+    #[test]
+    fn failed_witness_repair_does_not_publish_another_unwitnessed_revision() {
+        let root = TempDir::new().unwrap();
+        put(root.path(), "a.jpg", b"original");
+        let id = interrupted(root.path(), true);
+        let directory = root.path().join(format!("{STATE_DIR}/transactions/{id}"));
+        let head = directory.join("HEAD");
+        {
+            let store = Store::open(root.path()).unwrap();
+            let mut journal = store.load(&id).unwrap().unwrap();
+            store.resolve_pending(&mut journal).unwrap();
+            // Simulate interruption between publishing the move and flushing HEAD.
+            let mut proofs = fs::read(&head).unwrap();
+            proofs.truncate(WITNESS_BYTES);
+            fs::write(&head, &proofs).unwrap();
+            let mut journal = store.load(&id).unwrap().unwrap();
+
+            // Block HEAD writes after loading, independently of OS permissions.
+            fs::remove_file(&head).unwrap();
+            fs::create_dir(&head).unwrap();
+            assert!(store.restore(&mut journal).is_err());
+            fs::remove_dir(&head).unwrap();
+            fs::write(&head, proofs).unwrap();
+        }
+        assert_eq!(history(root.path()).unwrap()[0].status, "applying");
+        assert_eq!(fs::read(directory.join("staging/0")).unwrap(), b"original");
+        recover(root.path(), Some(&id)).unwrap();
+        assert_eq!(bytes(root.path(), "a.jpg"), b"original");
+        assert_eq!(history(root.path()).unwrap()[0].status, "rolled_back");
     }
 
     #[test]
@@ -2189,6 +2667,169 @@ mod tests {
     }
 
     #[test]
+    fn prepared_apply_hashes_once_before_the_two_durable_moves() {
+        use crate::metadata::{HASH_PASSES, Timezone, scan};
+
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        put(root, "a.mp4", b"video");
+        let scanned = scan(root, false, Timezone::Utc).unwrap();
+        let operations = [operation(root, "a.mp4", Some("b.mp4"))];
+        HASH_PASSES.set(0);
+        let prepared = prepare_apply(&scanned, &operations, &|_, _| {}).unwrap();
+        assert_eq!(HASH_PASSES.get(), 1);
+        let counts = std::cell::RefCell::new(Vec::new());
+        apply_prepared(prepared, &|_, _| {
+            counts.borrow_mut().push(HASH_PASSES.get())
+        })
+        .unwrap();
+        // Two checks around each journal sync, then one at the final path.
+        assert_eq!(*counts.borrow(), [1, 3, 5]);
+        assert_eq!(HASH_PASSES.get(), 6);
+    }
+
+    #[test]
+    fn same_size_edit_after_preparation_is_detected_before_moving() {
+        use crate::metadata::{Timezone, scan};
+
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        put(root, "a.mp4", b"video");
+        let source = root.join("a.mp4");
+        let modified =
+            filetime::FileTime::from_last_modification_time(&fs::metadata(&source).unwrap());
+        let scanned = scan(root, false, Timezone::Utc).unwrap();
+        let operations = [operation(root, "a.mp4", Some("b.mp4"))];
+        let prepared = prepare_apply(&scanned, &operations, &|_, _| {}).unwrap();
+        fs::write(&source, b"edits").unwrap();
+        filetime::set_file_mtime(&source, modified).unwrap();
+        assert!(operations[0].expected.matches_metadata(&source).unwrap());
+        let error = apply_prepared(prepared, &|done, _| assert_eq!(done, 0)).unwrap_err();
+        assert!(format!("{error:#}").contains("file changed"));
+        assert_eq!(bytes(root, "a.mp4"), b"edits");
+        assert!(!root.join("b.mp4").exists());
+        assert_eq!(history(root).unwrap()[0].status, "rolled_back");
+    }
+
+    #[test]
+    fn prepared_operations_must_match_the_verified_scan() {
+        use crate::metadata::{Timezone, scan};
+
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        put(root, "a.jpg", b"photo");
+        let scanned = scan(root, false, Timezone::Utc).unwrap();
+        put(root, "other.jpg", b"later");
+        let missing = operation(root, "other.jpg", Some("b.jpg"));
+        let mut stale = operation(root, "a.jpg", Some("b.jpg"));
+        stale.expected.sha256 = missing.expected.sha256.clone();
+        for op in [missing, stale] {
+            assert!(prepare_apply(&scanned, &[op], &|_, _| {}).is_err());
+        }
+        assert!(!root.join(STATE_DIR).exists());
+    }
+
+    #[test]
+    fn opposite_duplicate_choices_cannot_archive_both_unchanged_keepers() {
+        use crate::metadata::{Timezone, scan};
+        use crate::planner::{DuplicateChoice, build_plan, duplicate_groups};
+        use std::collections::BTreeMap;
+
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        for name in ["2024-01-02 03.04.05.jpg", "2024-01-02 03.04.05 (1).jpg"] {
+            put(root, name, b"duplicate");
+            filetime::set_file_mtime(
+                root.join(name),
+                filetime::FileTime::from_unix_time(1_704_164_645, 0),
+            )
+            .unwrap();
+        }
+        let scan = scan(root, false, Timezone::Utc).unwrap();
+        let groups = duplicate_groups(&scan).unwrap();
+        let choose = |index| {
+            let choices = BTreeMap::from([(groups[0].id, DuplicateChoice::Keep(index))]);
+            let plan = build_plan(&scan, &groups, &choices).unwrap();
+            assert_eq!(plan.summary.unchanged, 1);
+            assert_eq!(plan.summary.quarantine, 1);
+            plan
+        };
+        let first = choose(0);
+        let second = choose(1);
+        let compete = || {
+            let prepared = prepare_apply(&scan, &second.operations, &|_, _| {})?;
+            apply_prepared(prepared, &|_, _| {})
+        };
+
+        // Try the other plan immediately after checking the keeper, without
+        // depending on scheduler timing or the speed of hashing a large file.
+        let prepared = prepare_apply(&scan, &first.operations, &|done, _| {
+            if done == 1 {
+                assert!(compete().is_err(), "keeper was not protected by the lock");
+            }
+        })
+        .unwrap();
+        assert!(compete().is_err());
+        apply_prepared(prepared, &|_, _| {}).unwrap();
+        // Even after the lock is released, the second plan is now stale.
+        assert!(compete().is_err());
+        assert_eq!(
+            fs::read(root.join(&groups[0].files[0])).unwrap(),
+            b"duplicate"
+        );
+        assert!(!root.join(&groups[0].files[1]).exists());
+        assert_eq!(history(root).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn commit_rechecks_early_destinations_including_archived_duplicates() {
+        for target in [Some("first.jpg"), None] {
+            let dir = TempDir::new().unwrap();
+            let root = dir.path();
+            put(root, "a.jpg", b"photo");
+            put(root, "b.jpg", b"other");
+            let operations = [
+                operation(root, "a.jpg", target),
+                operation(root, "b.jpg", Some("second.jpg")),
+            ];
+            let mtime = filetime::FileTime::from_last_modification_time(
+                &fs::metadata(root.join("a.jpg")).unwrap(),
+            );
+            let destination = || match target {
+                Some(name) => root.join(name),
+                None => fs::read_dir(root.join(STATE_DIR).join("transactions"))
+                    .unwrap()
+                    .next()
+                    .unwrap()
+                    .unwrap()
+                    .path()
+                    .join("duplicates/0"),
+            };
+            let result = apply_with_progress(root, &operations, &|done, _| {
+                if done == 3 {
+                    let path = destination();
+                    // Edit after the first final move and keep size and mtime unchanged.
+                    assert_eq!(fs::read(&path).unwrap(), b"photo");
+                    fs::write(&path, b"edits").unwrap();
+                    filetime::set_file_mtime(&path, mtime).unwrap();
+                }
+            });
+            assert!(result.is_err(), "unexpected commit for {target:?}");
+            assert_eq!(history(root).unwrap()[0].status, "applying");
+            assert!(recover(root, None).is_err());
+            assert_eq!(fs::read(destination()).unwrap(), b"edits");
+            assert_eq!(bytes(root, "second.jpg"), b"other");
+
+            // Restoring the expected bytes and mtime makes recovery safe again.
+            fs::write(destination(), b"photo").unwrap();
+            filetime::set_file_mtime(destination(), mtime).unwrap();
+            recover(root, None).unwrap();
+            assert_eq!(bytes(root, "a.jpg"), b"photo");
+            assert_eq!(bytes(root, "b.jpg"), b"other");
+        }
+    }
+
+    #[test]
     fn apply_reports_every_durable_move_in_order() {
         let root = TempDir::new().unwrap();
         put(root.path(), "a.jpg", b"one");
@@ -2225,11 +2866,13 @@ mod tests {
             "sub//photo.jpg",
             ".hizuke/photo.jpg",
             ".imgrename/photo.jpg",
+            ".git/photo.jpg",
+            "sub/.GiT/photo.jpg",
             "sub/.IMGrENAME/photo.jpg",
             "photo.jpg/",
         ] {
             assert!(
-                validate_relative(Path::new(path)).is_err(),
+                validate_media_path(Path::new(path)).is_err(),
                 "accepted {path}"
             );
         }

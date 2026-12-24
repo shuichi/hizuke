@@ -84,6 +84,79 @@ fn date_bearing_derivatives_prioritize_exif_and_produce_canonical_targets() {
 }
 
 #[test]
+fn webp_accepts_prefixed_exif_only_inside_its_declared_chunk() {
+    let dir = tempdir().unwrap();
+    let mut bytes = date_bearing_container("webp", include_bytes!("fixtures/exif.webp"));
+    let chunk = bytes.windows(4).position(|w| w == b"EXIF").unwrap();
+    let length = le_u32(&bytes, chunk + 4);
+    // Put an odd-sized, padded chunk before the JPEG-style EXIF payload.
+    bytes.splice(chunk + 8..chunk + 8, *b"Exif\0\0");
+    bytes[chunk + 4..chunk + 8].copy_from_slice(&(length + 6).to_le_bytes());
+    let padding = *b"JUNK\x03\0\0\0abc\0";
+    bytes.splice(chunk..chunk, padding);
+    let chunk = chunk + padding.len();
+    let riff_size = (bytes.len() - 8) as u32;
+    bytes[4..8].copy_from_slice(&riff_size.to_le_bytes());
+    write_with_conflicting_mtime(&dir.path().join("a.webp"), &bytes);
+
+    // Leave the TIFF bytes in place, but exclude them from the EXIF chunk.
+    bytes[chunk + 4..chunk + 8].copy_from_slice(&6u32.to_le_bytes());
+    write_with_conflicting_mtime(&dir.path().join("b.webp"), &bytes);
+    bytes[chunk + 4..chunk + 8].copy_from_slice(&(length + 6).to_le_bytes());
+    bytes[4..8].copy_from_slice(&(riff_size - 8).to_le_bytes());
+    write_with_conflicting_mtime(&dir.path().join("c.webp"), &bytes);
+
+    let result = scan(dir.path(), false, Timezone::Local).unwrap();
+    assert_eq!(result.images.len(), 3);
+    assert_eq!(result.images[0].time_source, "EXIF DateTimeOriginal");
+    assert_eq!(
+        result.images[0].timestamp.to_string(),
+        "2024-06-07 08:09:10"
+    );
+    assert!(result.images[0].warnings.is_empty());
+    for image in &result.images[1..] {
+        assert_eq!(image.time_source, "mtime");
+        assert!(!image.warnings.is_empty());
+    }
+}
+
+#[test]
+fn heic_extent_beyond_eof_falls_back_without_aborting_other_images() {
+    let dir = tempdir().unwrap();
+    let mut bytes = include_bytes!("fixtures/exif.heic").to_vec();
+    let iloc = bytes.windows(4).position(|w| w == b"iloc").unwrap() - 4;
+    assert_eq!(be_u32(&bytes, iloc), 52);
+    // Replace each 32-bit offset/length pair with one 64-bit offset to EOF.
+    // The EXIF item's new offset cannot be represented by a signed OS seek.
+    bytes[iloc + 12] = 0x80;
+    bytes[iloc + 26..iloc + 34].fill(0);
+    bytes[iloc + 44..iloc + 52].copy_from_slice(&(1u64 << 63).to_be_bytes());
+    let broken = dir.path().join("broken.heic");
+    write_with_conflicting_mtime(&broken, &bytes);
+    write_with_conflicting_mtime(
+        &dir.path().join("valid.jpg"),
+        include_bytes!("fixtures/exif.jpg"),
+    );
+
+    let result = scan(dir.path(), false, Timezone::Utc).unwrap();
+    assert_eq!(result.images.len(), 2);
+    let image = &result.images[0];
+    assert_eq!(image.time_source, "mtime");
+    assert_eq!(image.timestamp.to_string(), "2000-01-01 00:00:00");
+    assert!(
+        image
+            .warnings
+            .iter()
+            .any(|w| w.contains("EXIF unavailable"))
+    );
+    assert_eq!(fs::read(broken).unwrap(), bytes);
+    assert_eq!(
+        result.images[1].timestamp.to_string(),
+        "2016-05-04 03:02:01"
+    );
+}
+
+#[test]
 fn truncated_and_damaged_container_corpus_never_panics_or_mutates_inputs() {
     let dir = tempdir().unwrap();
     let mut expected = BTreeMap::new();
