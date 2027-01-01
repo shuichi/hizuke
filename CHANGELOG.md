@@ -1,24 +1,43 @@
 # Changelog
 
-## Unreleased
+## 0.3.0
 
-- Added MP4 discovery and movie-header creation dates (32/64-bit `mvhd`), local/UTC conversion, and mtime fallback without external video tools.
-- Added MP4 date counts to preview/JSON summaries and documented MP4 timestamp semantics.
-- Fixed repeated journal write failures by syncing outstanding HEAD records before publishing a new revision.
-- Hold the collection lock from the post-confirmation file check through commit so concurrent duplicate choices cannot archive every copy.
-- Rollback and recovery now leave files already at their original paths in place, including files that could not be staged.
-- Reject symlink roots even when the directory argument ends in a separator or `/.`.
-- Read WebP EXIF chunks with either a TIFF header or a JPEG-style `Exif\0\0` prefix.
-- Recheck all final names and archived duplicates before marking an apply transaction as committed.
-- Store Windows file identities across confirmation, undo and recovery while retaining support for older journals.
-- Ignore regular `.DS_Store` files in the transaction list and report the paths of unexpected entries.
-- Fall back to mtime with a warning for out-of-bounds HEIC metadata offsets while propagating device errors.
-- Reject new scans and renames inside `.git` while keeping existing history available for undo and recovery.
-- Check for changed files and occupied paths in undo and recovery previews. Resolve interrupted moves without writing to history.
-- Require `--yes` for changes with `--json` and an explicit duplicate policy when needed. JSON mode never prompts.
-- Use the locked scan verification for the apply preflight, saving one full read per moved file.
-- Skip excluded directories before opening them and list each visited directory once during discovery.
-- Align the Cargo license identifier with the bundled GNU GPL v3 license.
+### Added
+
+- GitHub Releases now provides native Linux x64, macOS Apple Silicon, Windows ARM64 and Windows x64 archives with SHA-256 checksums and download links from the project page.
+- MP4 renaming uses creation dates from 32-bit and 64-bit `mvhd` headers, with local or UTC conversion and modification time as a fallback. No external video tools are required.
+- Preview and JSON summaries now count files dated from MP4 headers.
+
+### Changed
+
+- JSON mode no longer prompts. Use `--yes` to apply, undo or recover changes. If exact duplicates are found during apply, specify `--duplicates keep-all` or `--duplicates skip`.
+- `undo --dry-run` and `recover --dry-run` now report changed files and occupied paths. Recovery previews resolve interrupted moves without updating history and show only files that still need restoration.
+- New scans and renames inside `.git` are rejected. Existing history remains available for inspection, undo and recovery.
+- On Windows, new renames and restorations that rely on recorded file IDs require a volume identified as NTFS or ReFS. This prevents files from being stranded in staging when a move changes their ID. Preview and history remain available on FAT and exFAT.
+- The Cargo license identifier now matches the bundled GNU GPL v3 license (`GPL-3.0-only`).
+
+### Fixed
+
+- Repeated journal write failures no longer prevent recovery. Pending `HEAD` records are synced before the next revision is published.
+- Concurrent duplicate selections can no longer archive every copy. The collection stays locked from the post-confirmation checks through commit.
+- Rollback and recovery leave files already at their original paths in place, including files that could not be staged.
+- All renamed files and archived duplicates are checked again before the transaction is marked complete.
+- Windows file identities are preserved across confirmation, undo and recovery. Older journals remain readable.
+- Directory arguments are checked for symlinks in every component, including paths such as `link/..` and `link/child`. macOS temporary paths under the standard `/tmp` and `/var` aliases remain supported.
+- A failed destination or volume check on the first apply no longer creates a collection and blocks independent work in its subdirectories.
+- Detailed history remains readable after a media directory is moved. Restore previews and actual restores still validate the current paths.
+- A broken stderr pipe during review now stops apply, undo or recovery with a nonzero exit code. Closing a pipe that receives results still allows successful completion.
+- Windows now rejects writes to a hard-linked transaction lock or `HEAD` file.
+- Planning checks candidate names against the filesystem, including Unicode aliases on APFS, before choosing a collision suffix.
+- Updated the locked Serde crates and pin-project-lite to remove yanked dependency warnings. CI now checks for these warnings during installation.
+- WebP EXIF dates are read with or without the JPEG-style `Exif\0\0` prefix.
+- Out-of-bounds HEIC metadata offsets trigger a warning and a fallback to modification time. Device errors still stop the scan.
+- Regular `.DS_Store` files no longer block transaction history. Errors identify unexpected entries by path.
+
+### Performance
+
+- Reusing the locked scan verification saves one full read per moved file during apply.
+- Discovery skips excluded directories before opening them and lists each visited directory once.
 
 ## 0.2.0
 

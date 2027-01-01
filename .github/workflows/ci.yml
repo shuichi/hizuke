@@ -50,6 +50,14 @@ jobs:
             executable=hizuke.exe
           fi
           install_root="$install_temp/hizuke-install"
-          cargo install --path . --locked --root "$install_root"
+          export PATH="$install_root/bin:$PATH"
+          # Cargo permits yanked versions in a lockfile and exits successfully.
+          # Exercise the same locked install as users and check its diagnostics.
+          log="$install_temp/hizuke-install.log"
+          cargo install --color never --path . --locked --root "$install_root" 2>&1 | tee "$log"
+          if grep -Eiq 'warning:.*yanked' "$log"; then
+            echo "Refresh the yanked packages in Cargo.lock and the third-party notices." >&2
+            exit 1
+          fi
           "$install_root/bin/$executable" --version
           "$install_root/bin/$executable" --help

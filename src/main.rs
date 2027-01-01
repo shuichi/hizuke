@@ -9,7 +9,7 @@ use clap::{Args, CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum, 
 use hizuke::{control, engine, metadata, planner};
 use metadata::{Scan, Timezone};
 use planner::{DuplicateChoice, DuplicateGroup};
-use ui::{Input, Output, interactive, write_json};
+use ui::{Input, Output, interactive, write_json, write_stdout};
 
 #[derive(Parser)]
 #[command(
@@ -111,7 +111,8 @@ fn main() {
     let result = ctrlc::set_handler(|| {
         if !control::request_cancel() {
             // The journal remains recoverable even if a second interrupt forces exit.
-            eprintln!(
+            let _ = writeln!(
+                io::stderr().lock(),
                 "\nForced stop. Run `hizuke recover` in the image directory before continuing."
             );
             std::process::exit(130);
@@ -120,12 +121,6 @@ fn main() {
     .context("cannot install interrupt handler")
     .and_then(|_| run(cli));
     if let Err(error) = result {
-        if error.chain().any(|e| {
-            e.downcast_ref::<io::Error>()
-                .is_some_and(|e| e.kind() == io::ErrorKind::BrokenPipe)
-        }) {
-            return;
-        }
         let cancelled =
             control::is_cancelled() || error.downcast_ref::<control::Cancelled>().is_some();
         let code = if cancelled { 130 } else { 1 };
@@ -134,7 +129,8 @@ fn main() {
                 &serde_json::json!({"schema_version": 1, "error": {"kind": if cancelled { "cancelled" } else { "operation_failed" }, "message": format!("{error:#}"), "exit_code": code}}),
             );
         } else {
-            eprintln!(
+            let _ = writeln!(
+                io::stderr().lock(),
                 "{} {}",
                 output.paint(
                     if cancelled { "cancelled:" } else { "error:" },
@@ -207,17 +203,19 @@ fn run(cli: Cli) -> Result<()> {
                 if output.json {
                     write_json(&entries)?;
                 } else if !output.quiet {
-                    let mut out = io::stdout().lock();
-                    if entries.is_empty() {
-                        writeln!(out, "No transactions.")?;
-                    }
-                    for entry in entries {
-                        writeln!(
-                            out,
-                            "{}  {:12}  {} file(s)",
-                            entry.id, entry.status, entry.operations
-                        )?;
-                    }
+                    write_stdout(|out| {
+                        if entries.is_empty() {
+                            writeln!(out, "No transactions.")?;
+                        }
+                        for entry in entries {
+                            writeln!(
+                                out,
+                                "{}  {:12}  {} file(s)",
+                                entry.id, entry.status, entry.operations
+                            )?;
+                        }
+                        Ok(())
+                    })?;
                 }
             }
             Ok(())
@@ -225,8 +223,7 @@ fn run(cli: Cli) -> Result<()> {
         Some(Commands::Completions { shell }) => {
             let mut completion = Vec::new();
             clap_complete::generate(shell, &mut Cli::command(), "hizuke", &mut completion);
-            io::stdout().lock().write_all(&completion)?;
-            Ok(())
+            write_stdout(|out| Ok(out.write_all(&completion)?))
         }
     }
 }
@@ -312,7 +309,7 @@ fn scan_and_run(
                 &serde_json::json!({"schema_version":1,"transaction": null, "changed": 0, "plan": plan}),
             )?;
         } else if !output.quiet {
-            writeln!(io::stdout().lock(), "No changes needed.")?;
+            write_stdout(|out| Ok(writeln!(out, "No changes needed.")?))?;
         }
         return Ok(());
     }
@@ -341,17 +338,19 @@ fn scan_and_run(
     } else if let Some(id) = transaction
         && !output.quiet
     {
-        let mut out = io::stdout().lock();
-        writeln!(
-            out,
-            "{} {} change(s). Transaction: {id}",
-            output.paint("Done.", "32;1", false),
-            plan.operations.len()
-        )?;
-        writeln!(
-            out,
-            "To restore, run `hizuke undo --transaction {id}` from the image directory."
-        )?;
+        write_stdout(|out| {
+            writeln!(
+                out,
+                "{} {} change(s). Transaction: {id}",
+                output.paint("Done.", "32;1", false),
+                plan.operations.len()
+            )?;
+            writeln!(
+                out,
+                "To restore, run `hizuke undo --transaction {id}` from the image directory."
+            )?;
+            Ok(())
+        })?;
     }
     Ok(())
 }
@@ -417,10 +416,13 @@ fn restore(args: TransactionArgs, recover: bool, output: &Output, input: &mut In
             &serde_json::json!({"schema_version":1,"transaction":id,"restored":remaining,"status":"restored"}),
         )?;
     } else if !output.quiet {
-        writeln!(
-            io::stdout().lock(),
-            "Restored {remaining} original name(s). Transaction: {id}"
-        )?;
+        write_stdout(|out| {
+            writeln!(
+                out,
+                "Restored {remaining} original name(s). Transaction: {id}"
+            )?;
+            Ok(())
+        })?;
     }
     Ok(())
 }
@@ -429,11 +431,14 @@ fn print_restore(detail: &engine::TransactionDetail, output: &Output, stderr: bo
     if output.quiet {
         return Ok(());
     }
-    let mut out: Box<dyn Write> = if stderr {
-        Box::new(io::stderr().lock())
+    if stderr {
+        write_restore(detail, &mut io::stderr().lock())
     } else {
-        Box::new(io::stdout().lock())
-    };
+        write_stdout(|out| write_restore(detail, out))
+    }
+}
+
+fn write_restore(detail: &engine::TransactionDetail, out: &mut dyn Write) -> Result<()> {
     writeln!(out, "Transaction: {} ({})", detail.id, detail.status)?;
     for entry in &detail.entries {
         control::check_cancelled()?;
@@ -472,7 +477,7 @@ fn confirm(prompt: &str, yes: bool, input: &mut Input) -> Result<()> {
         interactive(),
         "confirmation requires a terminal; inspect with --dry-run, then use --yes for non-interactive execution. No image files were changed"
     );
-    eprint!("{prompt} [y/N] ");
+    write!(io::stderr().lock(), "{prompt} [y/N] ")?;
     io::stderr().flush()?;
     let answer = input.line()?;
     if matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
@@ -487,11 +492,13 @@ fn ask_duplicate(
     scan: &Scan,
     input: &mut Input,
 ) -> Result<DuplicateChoice> {
-    eprintln!(
+    let mut out = io::stderr();
+    writeln!(
+        out,
         "\nExact duplicate group {} ({} each):",
         group.id,
         ui::human_bytes(group.size)
-    );
+    )?;
     for (index, path) in group.files.iter().enumerate() {
         control::check_cancelled()?;
         let image_index = scan
@@ -499,23 +506,26 @@ fn ask_duplicate(
             .binary_search_by(|image| image.path.cmp(path))
             .map_err(|_| anyhow::anyhow!("missing duplicate image"))?;
         let image = &scan.images[image_index];
-        eprintln!(
+        writeln!(
+            out,
             "  {}) {:?}  [{}; {}]",
             index + 1,
             path,
             image.timestamp,
             image.time_source
-        );
+        )?;
     }
-    eprintln!(
+    writeln!(
+        out,
         "Choose the file to keep here. Other copies are archived, never deleted; undo restores them."
-    );
+    )?;
     loop {
-        eprint!(
+        write!(
+            out,
             "Keep [1-{}], [a]ll, [s]kip group, [q]uit: ",
             group.files.len()
-        );
-        io::stderr().flush()?;
+        )?;
+        out.flush()?;
         let answer = input.line()?.trim().to_ascii_lowercase();
         match answer.as_str() {
             "a" | "all" => return Ok(DuplicateChoice::KeepAll),
@@ -529,7 +539,7 @@ fn ask_duplicate(
                 }
             }
         }
-        eprintln!("Enter a listed number, a, s, or q.");
+        writeln!(out, "Enter a listed number, a, s, or q.")?;
     }
 }
 

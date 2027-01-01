@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, ensure};
 use serde::Serialize;
 
-use crate::engine::Operation;
+use crate::engine::{Operation, exists};
 use crate::metadata::{Scan, byte_equal};
 
 #[derive(Clone, Debug, Serialize)]
@@ -133,6 +133,12 @@ fn correct_name(path: &Path, stamp: &str) -> bool {
     !number.starts_with('0') && !number.is_empty() && number.bytes().all(|c| c.is_ascii_digit())
 }
 
+fn reserve_name(directory: &Path, names: &mut BTreeSet<String>, name: &str) -> Result<bool> {
+    // The volume may equate spellings beyond ASCII case folding. Check the
+    // candidate itself without following links before promising it in a plan.
+    Ok(names.insert(name.to_ascii_lowercase()) && !exists(&directory.join(name))?)
+}
+
 pub fn build_plan(
     scan: &Scan,
     groups: &[DuplicateGroup],
@@ -216,6 +222,7 @@ pub fn build_plan(
                 let names = occupied
                     .get_mut(parent)
                     .context("missing parent reservation")?;
+                let directory = scan.root.join(parent);
                 let suffix = next_suffix
                     .entry((
                         parent.to_owned(),
@@ -229,15 +236,12 @@ pub fn build_plan(
                     } else {
                         format!("{stamp} ({suffix}).{extension}")
                     };
-                    if names.insert(name.to_ascii_lowercase()) {
-                        *suffix = suffix
-                            .checked_add(1)
-                            .context("too many filename collisions")?;
-                        break parent.join(name);
-                    }
                     *suffix = suffix
                         .checked_add(1)
                         .context("too many filename collisions")?;
+                    if reserve_name(&directory, names, &name)? {
+                        break parent.join(name);
+                    }
                 };
                 ("rename", Some(target))
             }
@@ -291,6 +295,27 @@ pub fn build_plan(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reservation_checks_the_volume_even_for_names_absent_from_the_listing() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let mut names = BTreeSet::new();
+        fs::write(root.join("taken.jpg"), b"existing").unwrap();
+        assert!(!reserve_name(root, &mut names, "taken.jpg").unwrap());
+        assert!(reserve_name(root, &mut names, "free.jpg").unwrap());
+        assert!(!reserve_name(root, &mut names, "free.JPG").unwrap());
+        assert!(reserve_name(root, &mut names, "invalid\0.jpg").is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reservation_rejects_a_dangling_symlink_missing_from_the_listing() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        std::os::unix::fs::symlink("missing", root.join("link.jpg")).unwrap();
+        assert!(!reserve_name(root, &mut BTreeSet::new(), "link.jpg").unwrap());
+    }
 
     #[test]
     fn recognize_only_our_exact_names() {

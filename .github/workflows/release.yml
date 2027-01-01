@@ -1,0 +1,129 @@
+name: Release binaries
+
+on:
+  workflow_dispatch:
+  push:
+    tags: ['v[0-9]+.[0-9]+.[0-9]+']
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    if: github.event_name == 'workflow_dispatch' || github.event.created
+    name: Build and test ${{ matrix.target }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+          - os: macos-latest
+            target: aarch64-apple-darwin
+          - os: windows-11-arm
+            target: aarch64-pc-windows-msvc
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+    defaults:
+      run:
+        shell: bash
+    env:
+      RUSTFLAGS: -D warnings
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Select the native Rust toolchain
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          rustup set default-host "$TARGET"
+          rustup toolchain install stable --profile minimal --component rustfmt,clippy --no-self-update
+          rustup default stable
+          rustc -vV | tr -d '\r' | grep -Fx "host: $TARGET"
+      - name: Check release version and download links
+        if: runner.os == 'Linux'
+        run: |
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            version=$(cargo metadata --locked --no-deps --format-version 1 | jq -r '.packages[0].version')
+            if [[ "$GITHUB_REF_NAME" != "v$version" ]]; then
+              echo "::error::Expected tag v$version from Cargo.toml"
+              exit 1
+            fi
+          fi
+          python3 -B scripts/test_package.py
+          cargo fmt --check
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo test --locked
+      - run: cargo build --release --locked
+      - name: Package and test the extracted executable
+        run: |
+          py=python3
+          if [[ "$RUNNER_OS" == Windows ]]; then py=python; fi
+          "$py" scripts/package.py
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          path: target/dist/hizuke-*
+          archive: false
+          if-no-files-found: error
+
+  checksums:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          pattern: hizuke-*
+          path: target/dist
+          merge-multiple: true
+          skip-decompress: true
+      - run: python3 scripts/package.py --checksums
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          path: target/dist/SHA256SUMS
+          archive: false
+          if-no-files-found: error
+
+  publish:
+    needs: checksums
+    if: github.event_name == 'push' && github.ref_type == 'tag' && github.event.created
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          path: dist
+          merge-multiple: true
+          skip-decompress: true
+      - name: Verify and publish the release
+        working-directory: dist
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          sha256sum --check --strict SHA256SUMS
+          base="https://github.com/$GITHUB_REPOSITORY/blob/$GITHUB_REF_NAME"
+          cat > "$RUNNER_TEMP/notes.md" <<EOF
+          写真と MP4 動画のファイル名を日時にそろえるコマンドラインツールです。
+
+          | 環境 | ダウンロードするファイル |
+          | --- | --- |
+          | Linux x64（glibc、Ubuntu 24.04 でビルド） | hizuke-linux-x64-gnu.tar.gz |
+          | macOS（Apple Silicon） | hizuke-macos-arm64.tar.gz |
+          | Windows ARM64 | hizuke-windows-arm64.zip |
+          | Windows x64（Intel / AMD） | hizuke-windows-x64.zip |
+
+          SHA256SUMS と照合してから展開してください。Windows で名前を変更するには NTFS または ReFS のドライブが必要です。
+
+          [インストールと使い方]($base/README.md) · [変更履歴]($base/CHANGELOG.md) · [ソースコード](https://github.com/$GITHUB_REPOSITORY/tree/$GITHUB_REF_NAME)
+          EOF
+          gh release create "$GITHUB_REF_NAME" hizuke-* SHA256SUMS \
+            --repo "$GITHUB_REPOSITORY" --verify-tag \
+            --title "hizuke $GITHUB_REF_NAME" --notes-file "$RUNNER_TEMP/notes.md"

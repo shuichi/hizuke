@@ -24,6 +24,32 @@ fn photo(path: &Path, bytes: &[u8], timestamp: i64) {
 }
 
 #[test]
+fn unicode_aliases_reserve_exactly_the_names_the_volume_equates() {
+    let directory = TempDir::new().unwrap();
+    let root = directory.path();
+    let stamp = "2024-01-02 03.04.05";
+    // Some volumes resolve the Kelvin sign (U+212A) and ASCII k to the same entry.
+    let alias = root.join(format!("{stamp}.\u{212a}dc"));
+    fs::create_dir(&alias).unwrap();
+    let offset = usize::from(root.join(format!("{stamp}.kdc")).try_exists().unwrap());
+    photo(&root.join("a.kdc"), b"first", 1_704_164_645);
+    photo(&root.join("b.kdc"), b"second", 1_704_164_645);
+
+    let scan = scan(root, false, Timezone::Utc).unwrap();
+    let plan = build_plan(&scan, &[], &BTreeMap::new()).unwrap();
+    assert_eq!(plan.operations.len(), 2);
+    for (index, operation) in plan.operations.iter().enumerate() {
+        let name = match index + offset {
+            0 => format!("{stamp}.kdc"),
+            n => format!("{stamp} ({n}).kdc"),
+        };
+        assert_eq!(operation.target.as_deref(), Some(Path::new(&name)));
+        assert!(!root.join(name).try_exists().unwrap());
+    }
+    assert!(alias.is_dir());
+}
+
+#[test]
 fn generated_plans_preserve_bytes_extensions_parents_and_idempotence() {
     const EPOCH: i64 = 1_704_164_645;
     const EXTENSIONS: [&str; 6] = ["jpg", "JPG", "jpeg", "png", "PNG", "webp"];

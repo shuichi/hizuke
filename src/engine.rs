@@ -460,22 +460,30 @@ impl Store {
         Ok(())
     }
 
-    fn location(&self, journal: &Journal, index: usize, location: Location) -> Result<PathBuf> {
+    // A validated journal is sufficient for inspection, even if a photo's
+    // directory was moved or replaced. Never use this for filesystem access.
+    fn recorded_location(&self, journal: &Journal, index: usize, location: Location) -> PathBuf {
         let operation = &journal.operations[index];
-        let path = match location {
+        match location {
             Location::Original => self.root.join(&operation.source),
             Location::Staged => self
-                .transaction(&journal.id)?
+                .transactions
+                .join(&journal.id)
                 .join("staging")
                 .join(index.to_string()),
             Location::Final => match &operation.target {
                 Some(target) => self.root.join(target),
                 None => self
-                    .transaction(&journal.id)?
+                    .transactions
+                    .join(&journal.id)
                     .join("duplicates")
                     .join(index.to_string()),
             },
-        };
+        }
+    }
+
+    fn location(&self, journal: &Journal, index: usize, location: Location) -> Result<PathBuf> {
+        let path = self.recorded_location(journal, index, location);
         verify_components(&self.root, &path, true)?;
         Ok(path)
     }
@@ -581,6 +589,14 @@ impl Store {
         ensure!(journal.pending.is_none(), "unresolved journal move");
         let remaining = (0..journal.operations.len())
             .filter(|&index| journal.locations[index] != Location::Original);
+        // Legacy Windows journals without IDs don't depend on ID stability.
+        #[cfg(windows)]
+        if remaining
+            .clone()
+            .any(|i| journal.operations[i].expected.windows_id.is_some())
+        {
+            check_windows_volume(&self.transactions)?;
+        }
         // A missing staging directory can be recreated by the writer. If it
         // exists, the temporary destinations for finalized files must be free.
         let has_staging = exists(&self.transaction(&journal.id)?.join("staging"))?;
@@ -654,15 +670,16 @@ pub fn apply(root: &Path, operations: &[Operation]) -> Result<Option<String>> {
 /// Holds the collection lock until the approved operations have finished.
 #[must_use = "pass the prepared operations to apply_prepared to make changes"]
 pub struct PreparedApply<'a> {
-    store: Store,
+    root: PathBuf,
+    tree_lock: TreeLock,
     operations: &'a [Operation],
 }
 
 fn verify_source(root: &Path, relative: &Path, expected: &Fingerprint) -> Result<()> {
     crate::control::check_cancelled()?;
     let path = root.join(relative);
-    check_nested_ownership(root, &path)?;
     verify_components(root, &path, false)?;
+    check_nested_ownership(root, &path)?;
     ensure!(
         fingerprint(&path)? == *expected,
         "file changed since scanning: {relative:?}; no files were changed"
@@ -698,7 +715,8 @@ pub fn prepare_apply<'a>(
     // Do not create .hizuke for a scan that went stale during confirmation.
     crate::control::check_cancelled()?;
     Ok(PreparedApply {
-        store: Store::open_locked(root, tree_lock)?,
+        root,
+        tree_lock,
         operations,
     })
 }
@@ -717,63 +735,78 @@ pub fn apply_with_progress(
     }
     apply_prepared(
         PreparedApply {
-            store: Store::open_locked(root, tree_lock)?,
+            root,
+            tree_lock,
             operations,
         },
         progress,
     )
 }
 
-/// Consume the prepared operations without releasing the lock between phases.
-pub fn apply_prepared(
-    prepared: PreparedApply<'_>,
-    progress: &dyn Fn(usize, usize),
-) -> Result<Option<String>> {
-    let PreparedApply { store, operations } = prepared;
-    store.assert_finished()?;
-    if operations.is_empty() {
-        return Ok(None);
+// Check the volume where staging will live without creating a collection
+// marker. Existing state or transactions directories can be mount points.
+fn transaction_base(root: &Path) -> Result<PathBuf> {
+    let state = select_state_directory(root)?;
+    if !exists(&state)? {
+        return Ok(root.to_owned());
     }
+    verify_components(root, &state, false)?;
+    let transactions = state.join("transactions");
+    if !exists(&transactions)? {
+        return Ok(state);
+    }
+    verify_components(root, &transactions, false)?;
+    Ok(transactions)
+}
+
+fn preflight_apply(root: &Path, operations: &[Operation]) -> Result<()> {
+    let base = transaction_base(root)?;
+    #[cfg(unix)]
+    let device = std::os::unix::fs::MetadataExt::dev(&fs::metadata(&base)?);
+    #[cfg(windows)]
+    let mut directories = HashSet::from([base]);
+    #[cfg(not(any(unix, windows)))]
+    let _ = base;
     let sources: HashSet<_> = operations
         .iter()
         .map(|operation| operation.source.as_path())
         .collect();
-    let total = operations
-        .len()
-        .checked_mul(2)
-        .context("too many operations")?;
-    progress(0, total);
     for operation in operations {
         crate::control::check_cancelled()?;
-        let source = store.root.join(&operation.source);
-        check_nested_ownership(&store.root, &source)?;
+        let source = root.join(&operation.source);
         // Preparation already verified every source under this same lock.
         // Check identity again before creating the journal, without rehashing.
-        verify_components(&store.root, &source, false)?;
+        verify_components(root, &source, false)?;
+        check_nested_ownership(root, &source)?;
         ensure!(
             operation.expected.matches_metadata(&source)?,
             "file changed since planning; preserved without modification: {}",
             source.display()
         );
         #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt;
-            ensure!(
-                operation.expected.device == Some(fs::metadata(&store.transactions)?.dev()),
-                "file is on another filesystem; transactions require one filesystem: {}",
-                source.display()
-            );
-        }
+        ensure!(
+            operation.expected.device == Some(device),
+            "file is on another filesystem; transactions require one filesystem: {}",
+            source.display()
+        );
+        #[cfg(windows)]
+        directories.insert(source.parent().context("source has no parent")?.to_owned());
         if let Some(target) = &operation.target {
-            let path = store.root.join(target);
-            check_nested_ownership(&store.root, &path)?;
-            verify_components(&store.root, &path, true)?;
+            let path = root.join(target);
+            verify_components(root, &path, true)?;
+            check_nested_ownership(root, &path)?;
+            #[cfg(windows)]
+            directories.insert(
+                path.parent()
+                    .context("destination has no parent")?
+                    .to_owned(),
+            );
             #[cfg(unix)]
             {
                 use std::os::unix::fs::MetadataExt;
                 ensure!(
                     fs::metadata(path.parent().context("destination has no parent")?)?.dev()
-                        == fs::metadata(&store.transactions)?.dev(),
+                        == device,
                     "destination is on another filesystem: {}",
                     path.display()
                 );
@@ -785,6 +818,37 @@ pub fn apply_prepared(
             );
         }
     }
+    #[cfg(windows)]
+    for directory in directories {
+        crate::control::check_cancelled()?;
+        check_windows_volume(&directory)?;
+    }
+    Ok(())
+}
+
+/// Consume the prepared operations without releasing the lock between phases.
+pub fn apply_prepared(
+    prepared: PreparedApply<'_>,
+    progress: &dyn Fn(usize, usize),
+) -> Result<Option<String>> {
+    let PreparedApply {
+        root,
+        tree_lock,
+        operations,
+    } = prepared;
+    if operations.is_empty() {
+        return Ok(None);
+    }
+    let total = operations
+        .len()
+        .checked_mul(2)
+        .context("too many operations")?;
+    progress(0, total);
+    preflight_apply(&root, operations)?;
+    crate::control::check_cancelled()?;
+    // Only adopt a new collection once the plan can actually be executed.
+    let store = Store::open_locked(root, tree_lock)?;
+    store.assert_finished()?;
     let id = unique_id();
     let directory = store.transactions.join(&id);
     fs::create_dir(&directory)?;
@@ -979,13 +1043,12 @@ fn transaction_detail(root: &Path, id: &str, preview: bool) -> Result<Transactio
         if preview && journal.locations[index] == Location::Original {
             continue;
         }
-        let current = store.location(&journal, index, journal.locations[index])?;
+        let current = store.recorded_location(&journal, index, journal.locations[index]);
         let alternate = journal
             .pending
             .as_ref()
             .filter(|pending| pending.index == index)
-            .map(|pending| store.location(&journal, index, pending.to))
-            .transpose()?;
+            .map(|pending| store.recorded_location(&journal, index, pending.to));
         entries.push(RestoreEntry {
             current: current.strip_prefix(&store.root)?.to_owned(),
             original: operation.source.clone(),
@@ -1241,17 +1304,55 @@ pub(crate) fn canonical_media_root(root: &Path) -> Result<PathBuf> {
     Ok(root)
 }
 
+// macOS exposes the system temporary directories through /var and /tmp.
+// Accept only their standard targets, only as ancestors, and never let
+// ".." step out of the alias into /private.
+#[cfg(target_os = "macos")]
+fn system_temp_prefix(prefix: &Path, root: &Path) -> Result<bool> {
+    let expected = match prefix.to_str() {
+        Some("/var") => Path::new("private/var"),
+        Some("/tmp") => Path::new("private/tmp"),
+        _ => return Ok(false),
+    };
+    if root == prefix || fs::read_link(prefix)? != expected {
+        return Ok(false);
+    }
+    let mut depth = 0usize;
+    for part in root.strip_prefix(prefix)?.components() {
+        match part {
+            Component::Normal(_) => depth += 1,
+            Component::ParentDir if depth == 0 => return Ok(false),
+            Component::ParentDir => depth -= 1,
+            _ => {}
+        }
+    }
+    Ok(true)
+}
+
 fn canonical_root(root: &Path) -> Result<PathBuf> {
-    // A trailing separator or "/." makes the OS follow a directory symlink
-    // even for symlink_metadata. Strip those suffixes without resolving "..".
+    // Check each prefix before the OS resolves the next component, especially
+    // "..". Inspecting only the leaf would follow links in "link/child" or
+    // "link/..". Components also strips trailing separators and "/.".
     let root = root.components().as_path();
-    let metadata = fs::symlink_metadata(root)
-        .with_context(|| format!("cannot inspect directory {}", root.display()))?;
-    ensure!(
-        metadata.is_dir() && !metadata.file_type().is_symlink(),
-        "root must be a real directory, not a symlink: {}",
-        root.display()
-    );
+    ensure!(!root.as_os_str().is_empty(), "empty directory path");
+    let mut prefix = PathBuf::new();
+    for part in root.components() {
+        prefix.push(part);
+        if !matches!(part, Component::Normal(_)) {
+            continue;
+        }
+        let metadata = fs::symlink_metadata(&prefix)
+            .with_context(|| format!("cannot inspect directory {}", prefix.display()))?;
+        #[cfg(target_os = "macos")]
+        if metadata.file_type().is_symlink() && system_temp_prefix(&prefix, root)? {
+            continue;
+        }
+        ensure!(
+            metadata.is_dir() && !metadata.file_type().is_symlink(),
+            "root must be a real directory, not a symlink: {}",
+            prefix.display()
+        );
+    }
     let root = root
         .canonicalize()
         .with_context(|| format!("cannot resolve directory {root:?}"))?;
@@ -1539,7 +1640,7 @@ fn unique_id() -> String {
     )
 }
 
-fn exists(path: &Path) -> Result<bool> {
+pub(crate) fn exists(path: &Path) -> Result<bool> {
     match fs::symlink_metadata(path) {
         Ok(_) => Ok(true),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
@@ -1632,6 +1733,60 @@ fn open_exclusive(path: &Path) -> std::io::Result<File> {
     options.open(path)
 }
 
+// FAT can derive a file ID from its directory entry. A move to staging may
+// therefore invalidate the very ID needed for the next move or for rollback.
+#[cfg(any(windows, test))]
+fn check_windows_filesystem(path: &Path, filesystem: &str) -> Result<()> {
+    ensure!(
+        filesystem.eq_ignore_ascii_case("NTFS") || filesystem.eq_ignore_ascii_case("ReFS"),
+        "unsupported Windows filesystem {filesystem:?} at {path:?}: transactions require stable file IDs across renames (NTFS or ReFS)"
+    );
+    Ok(())
+}
+
+#[cfg(windows)]
+fn check_windows_volume(path: &Path) -> Result<()> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
+    use std::ptr::null_mut;
+    use windows_sys::Win32::Foundation::MAX_PATH;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_READ_ATTRIBUTES, GetVolumeInformationByHandleW,
+    };
+
+    // Query the volume holding this path, including mounted volumes below a
+    // drive root. BACKUP_SEMANTICS allows a directory to be opened for metadata.
+    let file = OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(path)
+        .with_context(|| format!("cannot open {path:?} to check the Windows filesystem"))?;
+    let mut name = [0u16; MAX_PATH as usize + 1];
+    // SAFETY: the handle is live, the buffer length is in WCHARs, and all
+    // unrequested output parameters are optional.
+    let result = unsafe {
+        GetVolumeInformationByHandleW(
+            file.as_raw_handle(),
+            null_mut(),
+            0,
+            null_mut(),
+            null_mut(),
+            null_mut(),
+            name.as_mut_ptr(),
+            name.len() as u32,
+        )
+    };
+    if result == 0 {
+        return Err(std::io::Error::last_os_error())
+            .with_context(|| format!("cannot determine the Windows filesystem at {path:?}"));
+    }
+    let end = name
+        .iter()
+        .position(|&unit| unit == 0)
+        .with_context(|| format!("unterminated filesystem name at {path:?}"))?;
+    check_windows_filesystem(path, &String::from_utf16_lossy(&name[..end]))
+}
+
 fn open_regular(path: &Path, writable: bool) -> Result<File> {
     let metadata = fs::symlink_metadata(path)?;
     ensure!(
@@ -1646,14 +1801,35 @@ fn open_regular(path: &Path, writable: bool) -> Result<File> {
         use std::os::unix::fs::OpenOptionsExt;
         options.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
     }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
     let file = options.open(path)?;
     let opened = file.metadata()?;
     ensure!(opened.is_file(), "state entry is not a regular file");
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
+    #[cfg(any(unix, windows))]
+    if writable {
+        #[cfg(unix)]
+        let links = std::os::unix::fs::MetadataExt::nlink(&opened);
+        #[cfg(windows)]
+        let links = {
+            use std::os::windows::io::AsRawHandle;
+            use windows_sys::Win32::Storage::FileSystem::{
+                BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
+            };
+            let mut info = BY_HANDLE_FILE_INFORMATION::default();
+            // SAFETY: inspect the same live handle that will be written.
+            if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
+                return Err(std::io::Error::last_os_error())
+                    .with_context(|| format!("cannot check link count of {path:?}"));
+            }
+            info.nNumberOfLinks
+        };
         ensure!(
-            !writable || opened.nlink() == 1,
+            links == 1,
             "refusing to write a hard-linked state file: {}",
             path.display()
         );
@@ -1775,6 +1951,47 @@ mod tests {
         );
         assert_eq!(bytes(root.path(), "a.jpg"), b"first");
         assert_eq!(bytes(root.path(), "b.jpg"), b"unrelated");
+        assert!(!root.path().join(STATE_DIR).exists());
+    }
+
+    #[test]
+    fn rejected_first_plan_does_not_claim_the_directory_tree() {
+        use crate::metadata::{Timezone, scan};
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        let child = root.join("nested");
+        fs::create_dir(&child).unwrap();
+        put(&child, "a.jpg", b"original");
+        let scanned = scan(root, true, Timezone::Utc).unwrap();
+        let operations = [operation(root, "nested/a.jpg", Some("nested/b.jpg"))];
+        let prepared = prepare_apply(&scanned, &operations, &|_, _| {}).unwrap();
+        assert!(!root.join(STATE_DIR).exists());
+        put(&child, "b.jpg", b"new occupant");
+        let error = apply_prepared(prepared, &|_, _| {}).unwrap_err();
+        assert!(error.to_string().contains("already exists"));
+        assert!(!root.join(STATE_DIR).exists());
+        assert_eq!(bytes(&child, "a.jpg"), b"original");
+        assert_eq!(bytes(&child, "b.jpg"), b"new occupant");
+        assert!(apply(root, &[]).unwrap().is_none());
+        assert!(!root.join(STATE_DIR).exists());
+        apply(&child, &[operation(&child, "a.jpg", Some("c.jpg"))]).unwrap();
+        assert_eq!(bytes(&child, "c.jpg"), b"original");
+    }
+
+    #[test]
+    fn failed_child_preflight_does_not_hide_media_from_parent_scan() {
+        use crate::metadata::{Timezone, scan};
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        let child = root.join("nested");
+        fs::create_dir(&child).unwrap();
+        put(&child, "a.jpg", b"original");
+        let op = operation(&child, "a.jpg", Some("missing/b.jpg"));
+        assert!(apply(&child, &[op]).is_err());
+        assert!(!child.join(STATE_DIR).exists());
+        let scanned = scan(root, true, Timezone::Utc).unwrap();
+        assert_eq!(scanned.images.len(), 1);
+        assert_eq!(scanned.images[0].path, Path::new("nested/a.jpg"));
     }
 
     #[test]
@@ -2526,15 +2743,46 @@ mod tests {
         assert!(!directory.join("journal-00000000000000000001.json").exists());
     }
 
-    #[cfg(unix)]
+    #[test]
+    fn windows_transactions_require_stable_file_ids() {
+        let path = Path::new("photos");
+        for filesystem in ["NTFS", "ReFS", "ntfs", "REFS"] {
+            check_windows_filesystem(path, filesystem).unwrap();
+        }
+        for filesystem in ["FAT", "FAT16", "FAT32", "exFAT", "EXFAT", "unknown", ""] {
+            let error = check_windows_filesystem(path, filesystem)
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("photos") && error.contains("stable file IDs"));
+            assert!(error.contains(filesystem));
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_volume_check_accepts_directories_and_files_without_writing_state() {
+        let root = TempDir::new().unwrap();
+        put(root.path(), "a.jpg", b"image");
+        check_windows_volume(root.path()).unwrap();
+        check_windows_volume(&root.path().join("a.jpg")).unwrap();
+        assert!(check_windows_volume(&root.path().join("missing")).is_err());
+        assert!(!root.path().join(STATE_DIR).exists());
+    }
+
+    #[cfg(any(unix, windows))]
     #[test]
     fn mutable_state_files_cannot_alias_other_files_through_hard_links() {
         let root = TempDir::new().unwrap();
-        put(root.path(), "state", b"preserve");
-        fs::hard_link(root.path().join("state"), root.path().join("photo.jpg")).unwrap();
-        assert!(open_regular(&root.path().join("state"), true).is_err());
-        assert!(open_regular(&root.path().join("state"), false).is_ok());
-        assert_eq!(bytes(root.path(), "photo.jpg"), b"preserve");
+        put(root.path(), "HEAD", b"preserve");
+        put(root.path(), "journal-00000000000000000001.json", b"event");
+        let head = root.path().join("HEAD");
+        assert!(open_regular(&head, true).is_ok());
+        fs::hard_link(&head, root.path().join("backup")).unwrap();
+        assert!(open_regular(&head, false).is_ok());
+        let error = append_witnesses(root.path(), 0, 1).unwrap_err();
+        assert!(error.to_string().contains("hard-linked state file"));
+        assert_eq!(bytes(root.path(), "backup"), b"preserve");
+        assert_eq!(bytes(root.path(), "HEAD"), b"preserve");
     }
 
     #[test]

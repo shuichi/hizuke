@@ -72,14 +72,17 @@ impl Output {
     }
 
     pub fn plan(&self, plan: &Plan, stderr: bool) -> Result<()> {
-        let mut out: Box<dyn Write> = if stderr {
-            Box::new(io::stderr().lock())
-        } else {
-            Box::new(io::stdout().lock())
-        };
         if self.quiet {
             return Ok(());
         }
+        if stderr {
+            self.write_plan(plan, &mut io::stderr().lock(), true)
+        } else {
+            write_stdout(|out| self.write_plan(plan, out, false))
+        }
+    }
+
+    fn write_plan(&self, plan: &Plan, out: &mut dyn Write, stderr: bool) -> Result<()> {
         writeln!(
             out,
             "{} {:?}",
@@ -202,11 +205,28 @@ pub fn human_bytes(bytes: u64) -> String {
     }
 }
 
+/// A consumer such as `head` may stop reading results early. Only suppress
+/// broken pipes while printing results to stdout. Failure to display a plan
+/// on stderr before a mutation must still abort the command with an error.
+pub fn write_stdout(render: impl FnOnce(&mut dyn Write) -> Result<()>) -> Result<()> {
+    match render(&mut io::stdout().lock()) {
+        Err(error)
+            if error
+                .downcast_ref::<io::Error>()
+                .is_some_and(|e| e.kind() == io::ErrorKind::BrokenPipe) =>
+        {
+            Ok(())
+        }
+        result => result,
+    }
+}
+
 pub fn write_json(value: &impl serde::Serialize) -> Result<()> {
-    let mut out = io::stdout().lock();
-    serde_json::to_writer_pretty(&mut out, value)?;
-    writeln!(out)?;
-    Ok(())
+    write_stdout(|out| {
+        serde_json::to_writer_pretty(&mut *out, value).map_err(io::Error::from)?;
+        writeln!(out)?;
+        Ok(())
+    })
 }
 
 pub struct Progress {

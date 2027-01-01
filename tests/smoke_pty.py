@@ -271,7 +271,7 @@ def destination_appearing_after_preview_is_not_overwritten():
         assert code == 1, transcript
         assert original.read_bytes() == b"original image"
         assert target.read_bytes() == b"new file from another application"
-        assert not list(root.glob(".hizuke/transactions/*/staging/*"))
+        assert not (root / ".hizuke").exists(), "failed preflight must not claim the directory"
         print("PASS: PTY destination created after planning is preserved without moving source")
 
 

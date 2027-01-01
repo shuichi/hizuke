@@ -435,6 +435,52 @@ fn recursion_is_opt_in_and_keeps_images_in_their_own_directories() {
 
 #[cfg(unix)]
 #[test]
+fn intermediate_symlinks_are_rejected_before_resolving_children_or_parents() {
+    use std::os::unix::fs::symlink;
+
+    let directory = TempDir::new().unwrap();
+    let root = directory.path();
+    let outside = root.join("outside");
+    fs::create_dir_all(outside.join("sub/photos")).unwrap();
+    fs::create_dir(root.join("normal")).unwrap();
+    symlink("../outside/sub", root.join("normal/link")).unwrap();
+    fixture(&outside.join("camera.jpg"), b"parent");
+    fixture(&outside.join("sub/photos/child.jpg"), b"child");
+    let before = snapshot(root);
+    for path in [
+        "normal/link/..",
+        "normal/link/photos",
+        "normal/link/photos/../.",
+    ] {
+        for command in ["preview", "apply", "history", "undo", "recover"] {
+            let mut args = vec![command, path];
+            if matches!(command, "apply" | "undo" | "recover") {
+                args.push("--yes");
+            }
+            let output = direct(&args, root);
+            assert_eq!(output.status.code(), Some(1), "{args:?}: {output:?}");
+            assert!(String::from_utf8_lossy(&output.stderr).contains("symlink"));
+            assert_eq!(snapshot(root), before);
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_system_temp_alias_cannot_be_used_to_enter_private() {
+    let directory = TempDir::new_in("/tmp").unwrap();
+    let root = directory.path();
+    fixture(&root.join("camera.jpg"), b"test");
+    successful(run(&["preview"], root));
+    for path in [Path::new("/tmp/..").to_owned(), root.join("../..")] {
+        let output = run(&["history"], &path);
+        assert_eq!(output.status.code(), Some(1));
+        assert!(String::from_utf8_lossy(&output.stderr).contains("symlink"));
+    }
+}
+
+#[cfg(unix)]
+#[test]
 fn symlink_roots_are_refused_even_with_trailing_separators_and_dots() {
     use std::os::unix::fs::symlink;
 
@@ -867,6 +913,36 @@ fn undo_dry_run_reports_conflicts_and_changes_but_history_stays_readable() {
 }
 
 #[test]
+fn history_uses_recorded_paths_when_a_media_directory_is_missing() {
+    let directory = TempDir::new().unwrap();
+    let root = directory.path();
+    let nested = root.join("nested");
+    fs::create_dir(&nested).unwrap();
+    fixture(&nested.join("camera.jpg"), b"nested photo");
+    fixture(&root.join("other.jpg"), b"other photo");
+    let applied = successful(run(&["apply", "-ry", "--json"], root));
+    let result: serde_json::Value = serde_json::from_slice(&applied.stdout).unwrap();
+    let id = result["transaction"].as_str().unwrap();
+    let detail = || successful(run(&["history", "--transaction", id, "--json"], root)).stdout;
+    let expected = detail();
+    fs::rename(&nested, root.join("moved")).unwrap();
+    let before = snapshot(root);
+    assert_eq!(detail(), expected);
+    for mode in ["--dry-run", "--yes"] {
+        let undo = run(&["undo", mode, "--json"], root);
+        assert_eq!(undo.status.code(), Some(1));
+        assert!(String::from_utf8_lossy(&undo.stdout).contains("nested"));
+    }
+    assert_eq!(snapshot(root), before);
+    fs::rename(root.join("moved"), &nested).unwrap();
+    successful(run(&["undo", "--yes"], root));
+    assert_eq!(
+        fs::read(nested.join("camera.jpg")).unwrap(),
+        b"nested photo"
+    );
+}
+
+#[test]
 fn recover_ignores_a_missing_directory_for_an_unmoved_file() {
     use hizuke::{engine, metadata, planner};
 
@@ -890,6 +966,12 @@ fn recover_ignores_a_missing_directory_for_an_unmoved_file() {
     });
     assert!(result.is_err());
     let before = snapshot(root);
+    let history = successful(run(&["history", "--json"], root));
+    let records: serde_json::Value = serde_json::from_slice(&history.stdout).unwrap();
+    let id = records[0]["id"].as_str().unwrap();
+    let history = successful(run(&["history", "--transaction", id, "--json"], root));
+    let detail: serde_json::Value = serde_json::from_slice(&history.stdout).unwrap();
+    assert_eq!(detail["entries"].as_array().unwrap().len(), 2);
     let blocked = run(&["recover", "--dry-run"], root);
     assert_eq!(blocked.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&blocked.stderr).contains("occupied"));
